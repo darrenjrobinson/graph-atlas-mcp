@@ -11,6 +11,34 @@ GitHub release notes (scripts/extract-changelog.js).
 
 ## [Unreleased]
 
+### Added
+
+- CI on pull requests and pushes to `main` (`.github/workflows/ci.yml`): build, tests and
+  `npm audit --audit-level=high`. Until now nothing ran on a pull request, so dependency
+  updates arrived with no checks at all.
+- A first test suite (`npm test`, Node's built-in runner, no database or network needed). It
+  covers the three places a silent mistake has cost the most: `fetchLatestDataRelease()`
+  choosing the newest calendar-tagged release over a newer semver one, `releaseBlockers()`
+  refusing a gutted database, and the CSDL parser's output shape, which the nightly diff
+  depends on.
+
+### Changed
+
+- Lockfile refreshed within the existing ranges: MCP SDK 2.5.0 (`@modelcontextprotocol/server`,
+  `/client`, `/core`), `@modelcontextprotocol/ext-apps` 2.0.4, and dev-only d3 7.9.2,
+  fast-xml-parser 5.12.1 and `@types/node` 26.6.12. The published ranges are unchanged, so an
+  npm install already resolved these; this brings development, CI and the nightly collection
+  onto the versions users run. fast-xml-parser parses the nightly `$metadata`, so it was
+  checked against that day's v1.0 and beta documents: the parsed output is byte-identical
+  before and after.
+
+### Security
+
+- The lockfile no longer pins cross-spawn 7.0.6 (GHSA-m6qr-m48x-3xhh, high, Windows only) or
+  fast-xml-parser 5.11.2 (GHSA-474x-hrwr-fgx4, low). Neither was reachable here: the server
+  never spawns a process through the MCP client package, and the parser only ever reads
+  Microsoft's own `$metadata`.
+
 ## [0.4.0] - 2026-10-22
 
 ### Changed
