@@ -19,6 +19,7 @@ import {
   type EdgePair,
   type Rings,
 } from './layout.js';
+import type { ExportFrame } from '../export.js';
 import type { EdgeKind, GraphEdge, GraphNode, NodeKind, StoreSnapshot } from '../types.js';
 
 const LINK_DISTANCE: Record<EdgeKind, number> = {
@@ -269,6 +270,38 @@ function graphBounds(): Bounds | null {
   const pad = 6; // getBBox leaves out stroke widths and the focus ring's glow
   const { x0, y0, x1, y1 }: Bounds = b;
   return { x0: x0 - pad, y0: y0 - pad, x1: x1 + pad, y1: y1 + pad };
+}
+
+/**
+ * What Export needs to draw the whole graph, not just the visible part: the svg, its
+ * viewport group, and the graph's extent in graph space, labels included. Null when the
+ * canvas is empty.
+ */
+export function getExportFrame(): ExportFrame | null {
+  const b = graphBounds();
+  if (!b) return null;
+  let x = b.x0;
+  let y = b.y0;
+  let width = b.x1 - b.x0;
+  let height = b.y1 - b.y0;
+  // exportPng shows labels that semantic zoom hides, so measure with them showing
+  const zoomedOut = viewport.classed('zoomed-out');
+  viewport.classed('zoomed-out', false);
+  try {
+    // the viewport's own box, in its untransformed space, covers the labels too
+    const bb = viewport.node()!.getBBox();
+    if (bb.width > 0 && bb.height > 0) ({ x, y, width, height } = bb);
+  } catch {
+    // getBBox needs a rendered SVG; the node extent will do
+  } finally {
+    viewport.classed('zoomed-out', zoomedOut);
+  }
+  const pad = 24;
+  return {
+    svg: svg.node()!,
+    viewport: viewport.node()!,
+    bounds: { x: x - pad, y: y - pad, width: width + 2 * pad, height: height + 2 * pad },
+  };
 }
 
 /** True when any part of the graph lies outside the viewport at the current pan and zoom. */
