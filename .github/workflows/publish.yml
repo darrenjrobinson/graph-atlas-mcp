@@ -97,6 +97,20 @@ jobs:
         run: ./mcp-publisher login github-oidc
 
       # Publishes server.json (version already synced by npm version / prepublishOnly).
-      # The registry validates the npm package via its mcpName field.
+      # The registry validates the npm package via its mcpName field, and npm can take a
+      # while to serve a version it has just accepted, so wait for npm to show it and retry
+      # rather than failing the run on the last step.
       - name: Publish to MCP Registry
-        run: ./mcp-publisher publish
+        env:
+          VERSION: ${{ steps.preflight.outputs.version }}
+        run: |
+          set -euo pipefail
+          for attempt in $(seq 1 20); do
+            if npm view "graph-atlas-mcp@$VERSION" version >/dev/null 2>&1 && ./mcp-publisher publish; then
+              exit 0
+            fi
+            echo "Attempt $attempt: graph-atlas-mcp@$VERSION not accepted by the MCP Registry yet; retrying in 15s"
+            sleep 15
+          done
+          echo "::error::MCP Registry publish did not succeed after 20 attempts"
+          exit 1
