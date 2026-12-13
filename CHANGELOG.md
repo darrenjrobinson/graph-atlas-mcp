@@ -32,6 +32,19 @@ GitHub release notes (scripts/extract-changelog.js).
   checked against that day's v1.0 and beta documents: the parsed output is byte-identical
   before and after.
 
+### Fixed
+
+- The visualiser flipping to the dark theme on a light host whenever the display mode
+  changed (opening a graph, *Expand*, *Minimise*). A host-context notification carries only
+  the fields that changed, and the theme was read from the notification rather than from the
+  merged context, so a display-mode-only change read as "no theme" and fell back to dark.
+- An expansion still in flight when *Reset* was pressed landing its nodes on the cleared
+  canvas, underneath the welcome card and with no focus. The late result is now kept in the
+  session cache, so the next visit to that node costs no tool call, but is not drawn. A
+  change-history request caught the same way no longer reopens the panel.
+- The toolbar running off the edge of a narrow frame. The search box was a fixed 260px; it
+  now gives way down to 140px once the toolbar has wrapped.
+
 ### Security
 
 - The lockfile no longer pins cross-spawn 7.0.6 (GHSA-m6qr-m48x-3xhh, high, Windows only) or

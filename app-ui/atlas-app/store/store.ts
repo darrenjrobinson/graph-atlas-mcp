@@ -61,7 +61,12 @@ function displayEdge(e: GraphEdge) {
   (adjacency.get(tgt) ?? adjacency.set(tgt, new Set()).get(tgt)!).add(src);
 }
 
-export function upsertNode(node: GraphNode): GraphNode {
+/**
+ * Cache a node and, unless display is false, put it on the canvas. Cache-only is for a
+ * result that arrives after the canvas it was fetched for has been reset: worth keeping,
+ * wrong to show.
+ */
+export function upsertNode(node: GraphNode, display = true): GraphNode {
   let n = nodeCache.get(node.id);
   if (n) {
     // Keep runtime state (position, hop, expanded); MERGE the data bag so a sparse
@@ -77,11 +82,11 @@ export function upsertNode(node: GraphNode): GraphNode {
     n = node;
     nodeCache.set(n.id, n);
   }
-  displayNode(n);
+  if (display) displayNode(n);
   return n;
 }
 
-export function upsertEdge(e: GraphEdge): GraphEdge {
+export function upsertEdge(e: GraphEdge, display = true): GraphEdge {
   let ed = edgeCache.get(e.id);
   if (!ed) {
     ed = e;
@@ -90,7 +95,7 @@ export function upsertEdge(e: GraphEdge): GraphEdge {
     (cacheIncident.get(src) ?? cacheIncident.set(src, new Set()).get(src)!).add(ed.id);
     (cacheIncident.get(tgt) ?? cacheIncident.set(tgt, new Set()).get(tgt)!).add(ed.id);
   }
-  displayEdge(ed);
+  if (display) displayEdge(ed);
   return ed;
 }
 

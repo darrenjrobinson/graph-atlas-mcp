@@ -27,10 +27,14 @@ bridge.onToolCall((n) => ($('stat-api').textContent = `${n} tool calls`));
 
 // ---------- graph merging ----------
 
-/** Fold a server {nodes, edges} delta into the store. */
-function mergeDelta(delta: Delta) {
-  for (const n of delta.nodes ?? []) store.upsertNode({ hop: Infinity, expanded: false, ...n });
-  for (const e of delta.edges ?? []) store.upsertEdge(e);
+// Bumped by Reset. A request that was in flight across a Reset answers for a canvas that
+// no longer exists: its result is kept in the cache but not shown.
+let canvasGeneration = 0;
+
+/** Fold a server {nodes, edges} delta into the store; display false caches it only. */
+function mergeDelta(delta: Delta, display = true) {
+  for (const n of delta.nodes ?? []) store.upsertNode({ hop: Infinity, expanded: false, ...n }, display);
+  for (const e of delta.edges ?? []) store.upsertEdge(e, display);
 }
 
 // ---------- model context ----------
@@ -110,6 +114,7 @@ async function expandNode(node: GraphNode) {
     return;
   }
   setStatus(`Expanding ${node.label}…`);
+  const generation = canvasGeneration;
   try {
     const delta = await bridge.expand({
       node_id: node.id,
@@ -118,16 +123,20 @@ async function expandNode(node: GraphNode) {
       endpoint: getEndpoint(),
       since: getSince(),
     });
-    mergeDelta(delta);
+    const stale = generation !== canvasGeneration;
+    mergeDelta(delta, !stale);
     node.expanded = true;
     (node.expandedIn ??= new Set()).add(key);
+    // Reset came first: the fetch is cached for next time, but putting it on the cleared
+    // canvas would strand nodes with no focus underneath the welcome card.
+    if (stale) return;
     store.computeHops(store.getFocusId());
     store.notify();
     setStatus(delta.message ?? 'Expanded');
     tellModel();
   } catch (err) {
     console.error(err);
-    setStatus((err as Error).message, true);
+    if (generation === canvasGeneration) setStatus((err as Error).message, true);
   }
 }
 
@@ -155,6 +164,7 @@ function loadAndFocus(result: SearchResult) {
 }
 
 function resetCanvas() {
+  canvasGeneration++;
   store.resetCanvas();
   hidePanel();
   $('welcome-msg').textContent =
@@ -167,13 +177,15 @@ function resetCanvas() {
 
 async function loadHistory(node: GraphNode) {
   setStatus(`Loading ${node.label} history…`);
+  const generation = canvasGeneration;
   try {
     const { total, events } = await bridge.timeline(node.id, { since: getSince() });
     node.timeline = { total, events };
+    if (generation !== canvasGeneration) return; // Reset closed the panel; don't reopen it
     setStatus(`${node.label}: ${total} recorded change(s)`);
     showPanel(node, { isFocus: node.id === store.getFocusId() });
   } catch (err) {
-    setStatus((err as Error).message, true);
+    if (generation === canvasGeneration) setStatus((err as Error).message, true);
   }
 }
 
@@ -426,7 +438,11 @@ app.ontoolinput = (params) => {
 };
 
 app.onhostcontextchanged = (params) => {
-  applyHostTheme((params as { hostContext?: { theme?: string } })?.hostContext ?? (params as { theme?: string }));
+  // params holds only the fields that changed, and the SDK has already merged them into
+  // getHostContext() by the time this runs. The theme must come from the merged context:
+  // read from params, a display-mode-only change (Expand / Minimise) carries no theme and
+  // flipped a light host to dark.
+  applyHostTheme(app.getHostContext?.() ?? (params as { hostContext?: { theme?: string } })?.hostContext ?? (params as { theme?: string }));
   // container dimensions / display mode may have changed — keep our height in step
   if (spaceClaimed) reportSize();
   syncExpandButton();
