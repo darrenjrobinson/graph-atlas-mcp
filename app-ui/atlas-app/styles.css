@@ -401,6 +401,25 @@ button.ghost:disabled:hover { background: transparent; }
 
 #panel .sub { color: var(--text-dim); font-size: 0.82rem; line-height: 1.45; }
 
+/* ---------- Relationships (what joins the node to its neighbours on the canvas) ---------- */
+
+.panel-rels { margin-top: 14px; }
+.panel-rels summary {
+  color: var(--text-dim);
+  font-size: 0.72rem;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  cursor: pointer;
+}
+.panel-rels summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.panel-rels ul { list-style: none; margin: 6px 0 0; padding: 0; }
+.panel-rels li {
+  padding: 5px 0;
+  border-top: 1px solid var(--border);
+  font-size: 0.82rem;
+  overflow-wrap: anywhere;
+}
+
 /* ---------- Timeline (change history in the panel) ---------- */
 
 .timeline-heading {

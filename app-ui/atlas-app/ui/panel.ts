@@ -42,6 +42,8 @@ interface PanelCallbacks {
 let panelEl: HTMLElement;
 let contentEl: HTMLElement;
 let actions: PanelCallbacks = {};
+// whether the relationship list is expanded; remembered across re-renders and nodes
+let relationshipsOpen = true;
 
 export function initPanel(cb: PanelCallbacks) {
   actions = cb;
@@ -64,7 +66,12 @@ function badge(text: string, danger: boolean): HTMLSpanElement {
   return b;
 }
 
-export function showPanel(node: GraphNode, { isFocus }: { isFocus: boolean }) {
+/**
+ * relationships: one line per direction and kind for every edge on the canvas that touches
+ * the node ("group → directoryObject · members, owners"). The canvas shows these only in a
+ * pointer tooltip; here they are text that the keyboard and a screen reader can reach.
+ */
+export function showPanel(node: GraphNode, { isFocus, relationships = [] }: { isFocus: boolean; relationships?: string[] }) {
   contentEl.innerHTML = '';
 
   const head = document.createElement('div');
@@ -143,6 +150,25 @@ export function showPanel(node: GraphNode, { isFocus }: { isFocus: boolean }) {
     p.className = 'sub';
     p.textContent = node.data.description;
     contentEl.appendChild(p);
+  }
+
+  if (relationships.length) {
+    const details = document.createElement('details');
+    details.className = 'panel-rels';
+    details.open = relationshipsOpen;
+    details.addEventListener('toggle', () => {
+      relationshipsOpen = details.open;
+    });
+    const summary = document.createElement('summary');
+    summary.textContent = `Relationships on the canvas (${relationships.length})`;
+    const ul = document.createElement('ul');
+    for (const line of relationships) {
+      const li = document.createElement('li');
+      li.textContent = line;
+      ul.appendChild(li);
+    }
+    details.append(summary, ul);
+    contentEl.appendChild(details);
   }
 
   if (node.timeline) renderTimeline(node.timeline.events, node.timeline.total);

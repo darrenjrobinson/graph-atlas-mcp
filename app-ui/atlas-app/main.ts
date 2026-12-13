@@ -7,6 +7,7 @@ import { App } from '@modelcontextprotocol/ext-apps';
 import * as bridge from './bridge.js';
 import * as store from './store/store.js';
 import { initCanvas, render, centerOn, fitToView, redistribute } from './viz/canvas.js';
+import { pairLines } from './viz/layout.js';
 import { renderLegend } from './viz/legend.js';
 import { initPanel, showPanel, hidePanel } from './ui/panel.js';
 import { initSearch } from './ui/search.js';
@@ -183,13 +184,33 @@ async function loadHistory(node: GraphNode) {
     node.timeline = { total, events };
     if (generation !== canvasGeneration) return; // Reset closed the panel; don't reopen it
     setStatus(`${node.label}: ${total} recorded change(s)`);
-    showPanel(node, { isFocus: node.id === store.getFocusId() });
+    openPanel(node);
   } catch (err) {
     if (generation === canvasGeneration) setStatus((err as Error).message, true);
   }
 }
 
 // ---------- UI wiring ----------
+
+/**
+ * What joins a node to its neighbours on the canvas, as lines of text for the panel. The
+ * canvas names relationships only in a tooltip on hover, which a keyboard cannot raise.
+ */
+function relationshipsOf(node: GraphNode): string[] {
+  const snap = store.snapshot();
+  const byId = new Map(snap.nodes.map((n) => [n.id, n]));
+  const idOf = (end: string | GraphNode) => (typeof end === 'object' ? end.id : end);
+  // ends as node objects, so the lines carry labels whether or not d3 has resolved the edge yet
+  const resolve = (end: string | GraphNode) => byId.get(idOf(end)) ?? end;
+  const touching = snap.edges
+    .filter((e) => idOf(e.source) === node.id || idOf(e.target) === node.id)
+    .map((e) => ({ ...e, source: resolve(e.source), target: resolve(e.target) }));
+  return pairLines(touching).sort((a, b) => a.localeCompare(b));
+}
+
+function openPanel(node: GraphNode) {
+  showPanel(node, { isFocus: node.id === store.getFocusId(), relationships: relationshipsOf(node) });
+}
 
 function redistributeNow() {
   const n = redistribute();
@@ -209,9 +230,7 @@ function onStoreChange(snapshot: StoreSnapshot) {
   renderLegend($('legend'), { presentKinds, presentNodeKinds });
 
   const sel = snapshot.nodes.find((n) => n.id === snapshot.selectedId);
-  if (sel && !$('panel').hidden) {
-    showPanel(sel, { isFocus: sel.id === snapshot.focusId });
-  }
+  if (sel && !$('panel').hidden) openPanel(sel);
 }
 
 /** Tab/endpoint changes re-expand the focus when its new dimension isn't cached yet. */
@@ -224,7 +243,7 @@ function initUi() {
   initCanvas($('canvas'), {
     onNodeClick: (node) => {
       store.setSelected(node.id);
-      showPanel(node, { isFocus: node.id === store.getFocusId() });
+      openPanel(node);
     },
     onNodeDblClick: (node) => flipContext(node),
     onBackgroundClick: () => {
