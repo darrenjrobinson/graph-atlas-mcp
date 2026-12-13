@@ -60,6 +60,8 @@ let lastFitSize = { w: 0, h: 0 }; // rect size at the last successful fit
 let userAdjusted = false; // user panned/zoomed since our last fit
 
 const DBLCLICK_MS = 450;
+const FADE_IN_MS = 300;
+const FADE_OUT_MS = 200;
 let currentFilters: { edgeKinds: Set<EdgeKind>; nodeKinds: Set<NodeKind> } = {
   edgeKinds: new Set(),
   nodeKinds: new Set(),
@@ -272,7 +274,17 @@ export function render(snapshot: StoreSnapshot) {
   edgeLayer
     .selectAll<SVGLineElement, GraphEdge>('line')
     .data(edges, (d) => d.id)
-    .join('line')
+    .join(
+      (enter) => {
+        // the opacity attribute, not the style: a style would beat the .dim class rule
+        const line = enter.append('line').attr('opacity', 0);
+        line.transition('fade').duration(FADE_IN_MS).attr('opacity', 1);
+        return line;
+      },
+      // an element still fading out can be re-joined: cancel the pending remove
+      (update) => update.interrupt('fade').attr('opacity', 1),
+      (exit) => exit.interrupt('fade').transition('fade').duration(FADE_OUT_MS).attr('opacity', 0).remove(),
+    )
     .attr('class', 'edge')
     .attr('stroke', (d) => edgeColor(d.kind))
     .attr('stroke-width', 1.5);
@@ -282,7 +294,8 @@ export function render(snapshot: StoreSnapshot) {
     .data(nodes, (d) => d.id)
     .join(
       (enter) => {
-        const g = enter.append('g').attr('class', 'node');
+        const g = enter.append('g').attr('class', 'node').attr('opacity', 0);
+        g.transition('fade').duration(FADE_IN_MS).attr('opacity', 1);
         g.call(dragBehavior());
         // Double-click is detected from two clicks on the same node rather
         // than the native dblclick event — the native event needs both clicks
@@ -301,8 +314,8 @@ export function render(snapshot: StoreSnapshot) {
         g.on('dblclick', (event: Event) => event.stopPropagation());
         return g;
       },
-      (update) => update,
-      (exit) => exit.remove(),
+      (update) => update.interrupt('fade').attr('opacity', 1),
+      (exit) => exit.interrupt('fade').transition('fade').duration(FADE_OUT_MS).attr('opacity', 0).remove(),
     )
     .classed('focus', (d) => d.id === focusId)
     .classed('selected', (d) => d.id === snapshot.selectedId)

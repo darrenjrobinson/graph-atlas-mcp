@@ -18,12 +18,25 @@ export function radiusOf(node: GraphNode, isFocus: boolean): number {
   return (NODE_RADIUS[node.kind] ?? 16) * (isFocus ? 1.45 : 1);
 }
 
-/** Install per-kind <symbol> icons. */
+/** Install per-kind <symbol> icons and the focus ring's glow filter. */
 export function installDefs(svg: d3.Selection<SVGSVGElement, unknown, null, undefined>) {
   const defs = svg.append('defs');
   for (const [kind, path] of Object.entries(ICONS)) {
     defs.append('symbol').attr('id', `icon-${kind}`).attr('viewBox', '0 0 24 24').append('path').attr('d', path);
   }
+
+  // soft halo behind the focus ring
+  const glow = defs
+    .append('filter')
+    .attr('id', 'glow')
+    .attr('x', '-50%')
+    .attr('y', '-50%')
+    .attr('width', '200%')
+    .attr('height', '200%');
+  glow.append('feGaussianBlur').attr('in', 'SourceGraphic').attr('stdDeviation', 3).attr('result', 'blur');
+  const merge = glow.append('feMerge');
+  merge.append('feMergeNode').attr('in', 'blur');
+  merge.append('feMergeNode').attr('in', 'SourceGraphic');
 }
 
 function iconContrast(fill: string): string {
@@ -31,9 +44,15 @@ function iconContrast(fill: string): string {
   return d3.hcl(fill).l > 60 ? '#132036' : isLightTheme() ? '#f2f6fc' : '#dce3ee';
 }
 
+const TWEEN_MS = 400;
+
+type Part<E extends d3.BaseType> = d3.Selection<E, unknown, null, undefined>;
+
 /**
- * Render/update node visuals inside each node <g>. Called on every store
- * change; rebuilds the glyph so hop recolors and theme flips apply.
+ * Render/update node visuals inside each node <g>. Called on every store change. The
+ * children are built once and then updated in place, tweening to their new state, so a
+ * context flip recolours and resizes smoothly instead of snapping — and nothing is torn
+ * down and rebuilt under the pointer or the keyboard focus.
  */
 export function drawNode(
   selection: d3.Selection<SVGGElement, GraphNode, SVGGElement, unknown>,
@@ -42,63 +61,76 @@ export function drawNode(
   selection.each(function (d) {
     const g = d3.select(this);
     const isFocus = d.id === focusId;
+    const r0 = NODE_RADIUS[d.kind] ?? 16;
     const r = radiusOf(d, isFocus);
     const fill = nodeFill(d, maxHop, hasFocus);
+    const first = g.select('circle.body').empty();
 
-    g.selectAll('*').remove();
-
-    // dashed accent focus ring
-    if (isFocus) {
+    if (first) {
+      // Paint order: rings, body, icon, activity dot, label. All six always exist; the
+      // ones that don't apply are hidden rather than removed, so the order never shifts.
       g.append('circle')
         .attr('class', 'focus-ring')
-        .attr('r', r + 5)
         .attr('fill', 'none')
         .attr('stroke', '#4f8ef7')
         .attr('stroke-width', 2)
-        .attr('stroke-dasharray', '3 3');
+        .attr('stroke-dasharray', '3 3')
+        .attr('r', r + 5)
+        .attr('opacity', 0);
+      g.append('circle').attr('class', 'danger-ring').attr('fill', 'none').attr('stroke', DANGER).attr('stroke-width', 2);
+      g.append('circle').attr('class', 'body').attr('stroke-width', 1.5);
+      // the icon is built at the kind's base radius and scaled for the focus
+      const s = r0 * 1.15;
+      g.append('g')
+        .attr('class', 'glyph')
+        .append('use')
+        .attr('href', `#icon-${d.kind}`)
+        .attr('x', -s / 2)
+        .attr('y', -s / 2)
+        .attr('width', s)
+        .attr('height', s);
+      g.append('circle').attr('class', 'activity-dot').attr('r', 4).attr('stroke-width', 1);
+      g.append('text').attr('class', 'node-label').attr('text-anchor', 'middle');
     }
+
+    // On the first draw there is nothing to tween from, so set the state outright.
+    // A transition takes .attr() like a selection does; the cast keeps one code path.
+    const tween = <E extends d3.BaseType>(part: Part<E>, name: string): Part<E> =>
+      first ? part : (part.transition(name).duration(TWEEN_MS) as unknown as Part<E>);
+
+    // focus ring: always present, faded in or out. A filter costs per node, so only the
+    // live ring is blurred.
+    const ring = g.select<SVGCircleElement>('circle.focus-ring').attr('filter', isFocus ? 'url(#glow)' : null);
+    tween(ring, 'ring')
+      .attr('r', r + 5)
+      .attr('opacity', isFocus ? 1 : 0);
 
     // solid red signal ring — privileged role / admin-consent permission
-    if (isDanger(d)) {
-      g.append('circle')
-        .attr('class', 'danger-ring')
-        .attr('r', r + 3)
-        .attr('fill', 'none')
-        .attr('stroke', DANGER)
-        .attr('stroke-width', 2);
-    }
+    const danger = g.select<SVGCircleElement>('circle.danger-ring').attr('display', isDanger(d) ? null : 'none');
+    tween(danger, 'danger').attr('r', r + 3);
 
-    g.append('circle')
+    // body: radius and fill tween (d3 interpolates colour strings natively)
+    tween(g.select<SVGCircleElement>('circle.body'), 'body')
       .attr('r', r)
       .attr('fill', fill)
-      .attr('stroke', isFocus ? '#4f8ef7' : nodeStroke())
-      .attr('stroke-width', 1.5);
+      .attr('stroke', isFocus ? '#4f8ef7' : nodeStroke());
 
-    const s = r * 1.15;
-    g.append('use')
-      .attr('href', `#icon-${d.kind}`)
-      .attr('x', -s / 2)
-      .attr('y', -s / 2)
-      .attr('width', s)
-      .attr('height', s)
-      .attr('fill', iconContrast(fill));
+    const glyph = g.select<SVGGElement>('g.glyph');
+    tween(glyph, 'scale').attr('transform', `scale(${r / r0})`);
+    tween(glyph.select<SVGUseElement>('use'), 'tint').attr('fill', iconContrast(fill));
 
     // recent-change activity dot at the node's top-right
     const activity = activityColor(Number(d.data.change_count ?? 0));
-    if (activity) {
-      g.append('circle')
-        .attr('class', 'activity-dot')
-        .attr('cx', r * 0.7)
-        .attr('cy', -r * 0.7)
-        .attr('r', 4)
-        .attr('fill', activity)
-        .attr('stroke', nodeStroke())
-        .attr('stroke-width', 1);
-    }
+    const dot = g
+      .select<SVGCircleElement>('circle.activity-dot')
+      .attr('display', activity ? null : 'none')
+      .attr('fill', activity ?? 'none')
+      .attr('stroke', nodeStroke());
+    tween(dot, 'dot')
+      .attr('cx', r * 0.7)
+      .attr('cy', -r * 0.7);
 
-    g.append('text')
-      .attr('class', 'node-label')
-      .attr('text-anchor', 'middle')
+    g.select<SVGTextElement>('text.node-label')
       .attr('y', r + 13)
       .text(d.label.length > 24 ? d.label.slice(0, 23) + '…' : d.label);
   });
