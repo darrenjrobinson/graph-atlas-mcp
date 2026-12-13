@@ -49,6 +49,7 @@ git clone https://github.com/darrenjrobinson/graph-atlas-mcp.git
 cd graph-atlas-mcp
 npm install
 npm run build
+npm test        # no database or network needed
 ```
 
 ### Populate the database (first run)

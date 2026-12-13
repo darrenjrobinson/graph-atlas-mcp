@@ -1,0 +1,48 @@
+name: CI
+
+# Validates pull requests and pushes to main. Deliberately separate from publish.yml and
+# collect.yml: an advisory published in a dependency should block a PR for triage, never an
+# unrelated npm publish or the nightly data release.
+#
+# The nightly snapshot commit is pushed with GITHUB_TOKEN, which does not trigger workflows,
+# so it never runs this; paths-ignore covers a snapshot pushed by hand.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    paths-ignore:
+      - 'snapshots/**'
+
+permissions:
+  contents: read
+
+concurrency: # a new push supersedes an in-flight run on the same ref
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24' # matches publish.yml
+
+      - name: Install dependencies
+        run: npm ci
+
+      # Server tsc, the app-ui typecheck, then the esbuild bundle.
+      - name: Build
+        run: npm run build
+
+      # No database and no network: the release lookup runs against a stubbed fetch, the
+      # database guard against in-memory databases, the CSDL parser against a fixture.
+      - name: Test
+        run: npm test
+
+      - name: Audit # high and above only, so a moderate in an unreachable subtree does not block a PR
+        run: npm audit --audit-level=high
