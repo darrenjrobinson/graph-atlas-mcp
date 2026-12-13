@@ -77,6 +77,15 @@ let userAdjusted = false; // user panned/zoomed since our last fit
 let hoverId: string | null = null;
 let dragging = false;
 
+// The edge tooltip. It can be long (every relationship between two nodes), so it must be
+// readable at leisure: it lingers after the pointer leaves the edge, stays while the pointer
+// is on the tooltip itself, and Escape dismisses it without moving the pointer.
+const TIP_LINGER_MS = 300;
+let tipPairId: string | null = null; // the pair the tooltip is showing
+let overPairId: string | null = null; // the pair the pointer is on
+let tipDismissedId: string | null = null; // dismissed with Escape: quiet until the pointer leaves that edge
+let tipHideTimer: ReturnType<typeof setTimeout> | null = null;
+
 // what a screen reader calls each kind of node
 const KIND_NAMES: Record<string, string> = { EntityType: 'Entity', Permission: 'Permission', Role: 'Role' };
 
@@ -106,7 +115,19 @@ export function initCanvas(container: HTMLElement, callbacks: CanvasCallbacks = 
   viewport = svg.append('g').attr('class', 'viewport');
   edgeLayer = viewport.append('g').attr('class', 'edges');
   edgeHitLayer = viewport.append('g').attr('class', 'edge-hits'); // under the nodes, so a node always wins the pointer
-  edgeTip = d3.select(container).append('div').attr('class', 'edge-tip').attr('role', 'tooltip').property('hidden', true);
+  edgeTip = d3
+    .select(container)
+    .append('div')
+    .attr('class', 'edge-tip')
+    .attr('role', 'tooltip')
+    .property('hidden', true)
+    .on('mouseenter', cancelTipHide)
+    .on('mouseleave', scheduleTipHide);
+  document.addEventListener('keydown', (event) => {
+    if (event.key !== 'Escape' || tipPairId === null) return;
+    tipDismissedId = overPairId; // or the next mousemove on the edge would bring it straight back
+    hideEdgeTip();
+  });
   nodeLayer = viewport.append('g').attr('class', 'nodes');
 
   zoomBehavior = d3
@@ -352,6 +373,7 @@ function dragBehavior() {
 
 export function setFilters(filters: { edgeKinds: Set<EdgeKind>; nodeKinds: Set<NodeKind> }) {
   currentFilters = filters;
+  hideEdgeTip(); // it lists what was showing before the change
   applyFilters();
 }
 
@@ -414,18 +436,44 @@ function applyFilters() {
  * are left out, and a pair with nothing else on it shows no tooltip at all.
  */
 function showEdgeTip(event: MouseEvent, pair: EdgePair) {
-  if (dragging) return;
-  const shown = pair.edges.filter((e) => !edgeFiltered(e));
-  if (!shown.length) return;
-  const ids = new Set(shown.map((e) => e.id));
-  edgeLayer.selectAll<SVGLineElement, GraphEdge>('line').classed('hovered', (d) => ids.has(d.id));
-  edgeTip
-    .property('hidden', false)
-    .selectAll<HTMLDivElement, string>('div')
-    .data(pairLines(shown))
-    .join('div')
-    .text((line) => line);
+  overPairId = pair.id;
+  if (dragging || tipDismissedId === pair.id) return;
+  // The pointer is crossing this edge on its way from another one to that one's tooltip:
+  // leave the tooltip it is heading for alone. If it stops here instead, the linger runs
+  // out and the next move over this edge shows this one.
+  if (tipPairId !== null && tipPairId !== pair.id && tipHideTimer !== null) return;
+  cancelTipHide();
+  if (tipPairId !== pair.id) {
+    const shown = pair.edges.filter((e) => !edgeFiltered(e));
+    if (!shown.length) return;
+    const ids = new Set(shown.map((e) => e.id));
+    edgeLayer.selectAll<SVGLineElement, GraphEdge>('line').classed('hovered', (d) => ids.has(d.id));
+    edgeTip
+      .property('hidden', false)
+      .selectAll<HTMLDivElement, string>('div')
+      .data(pairLines(shown))
+      .join('div')
+      .text((line) => line);
+    tipPairId = pair.id;
+  }
   moveEdgeTip(event);
+}
+
+function leaveEdge(_event: MouseEvent, pair: EdgePair) {
+  if (overPairId === pair.id) overPairId = null;
+  if (tipDismissedId === pair.id) tipDismissedId = null;
+  scheduleTipHide();
+}
+
+function scheduleTipHide() {
+  if (tipPairId === null || tipHideTimer !== null) return;
+  tipHideTimer = setTimeout(hideEdgeTip, TIP_LINGER_MS);
+}
+
+function cancelTipHide() {
+  if (tipHideTimer === null) return;
+  clearTimeout(tipHideTimer);
+  tipHideTimer = null;
 }
 
 function moveEdgeTip(event: MouseEvent) {
@@ -442,6 +490,8 @@ function moveEdgeTip(event: MouseEvent) {
 }
 
 function hideEdgeTip() {
+  cancelTipHide();
+  tipPairId = null;
   if (!edgeTip || edgeTip.property('hidden')) return;
   edgeTip.property('hidden', true);
   edgeLayer.selectAll('line.hovered').classed('hovered', false);
@@ -486,8 +536,8 @@ function draw(snapshot: StoreSnapshot) {
         .append('line')
         .attr('class', 'edge-hit')
         .on('mouseenter', showEdgeTip)
-        .on('mousemove', moveEdgeTip)
-        .on('mouseleave', hideEdgeTip),
+        .on('mousemove', showEdgeTip) // also follows the pointer, and re-shows after a linger ran out
+        .on('mouseleave', leaveEdge),
     );
 
   nodeLayer

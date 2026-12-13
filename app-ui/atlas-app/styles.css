@@ -255,10 +255,13 @@ button.ghost:disabled:hover { background: transparent; }
   pointer-events: stroke;
   cursor: help;
 }
+/* The pointer can move onto the tooltip to read it (and select from it); see the linger
+   in viz/canvas.ts. */
 .edge-tip {
   position: absolute;
   z-index: 5;
-  pointer-events: none;
+  cursor: default;
+  user-select: text;
   max-width: 360px;
   padding: 5px 9px;
   border: 1px solid var(--border);
