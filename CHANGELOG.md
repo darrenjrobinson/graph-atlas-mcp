@@ -44,6 +44,13 @@ GitHub release notes (scripts/extract-changelog.js).
   change-history request caught the same way no longer reopens the panel.
 - The toolbar running off the edge of a narrow frame. The search box was a fixed 260px; it
   now gives way down to 140px once the toolbar has wrapped.
+- The search results opening partly outside a narrow frame, with the start of every name
+  cut off. The results list is wider than the search box and hung off its right edge, so
+  once the box had shrunk and moved left, the list's left edge was outside the frame. It
+  is now narrowed to what the frame holds and slid right as far as that takes.
+- The search results opening underneath the detail panel and the legend wherever they
+  overlapped, which in a wide frame was whenever the panel was open.
+- Long names in the search results running out of the side of the list; they now wrap.
 
 ### Security
 

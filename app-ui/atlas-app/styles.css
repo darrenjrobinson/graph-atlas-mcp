@@ -54,7 +54,10 @@ body {
 /* ---------- Toolbar ---------- */
 
 #toolbar {
-  position: relative; /* z-index is inert on static elements — the stage overlays would paint over us */
+  /* Above the stage overlays (panel and legend, z-index 20): the search results hang down
+     over the stage from inside this stacking context, and must not open underneath them.
+     Positioned because z-index is inert on static elements. */
+  position: relative;
   display: flex;
   flex: none; /* never squash vertically when the host hands us a short frame */
   flex-wrap: wrap;
@@ -63,7 +66,7 @@ body {
   padding: 10px 16px;
   background: var(--bg-raised);
   border-bottom: 1px solid var(--border);
-  z-index: 10;
+  z-index: 30;
 }
 
 .brand {
@@ -141,6 +144,8 @@ body {
 #search-input:focus { border-color: var(--accent); }
 #search-input:disabled { opacity: 0.4; }
 
+/* width and right are set by placeResults() in ui/search.ts, which keeps the popup inside
+   a frame narrower than this */
 #search-results {
   position: absolute;
   top: calc(100% + 6px);
@@ -169,8 +174,9 @@ body {
 }
 
 #search-results li:hover { background: #4f8ef726; }
-#search-results .r-name { font-weight: 600; font-size: 0.92rem; }
-#search-results .r-sub { color: var(--text-dim); font-size: 0.8rem; }
+/* names are single unbroken words, some longer than the popup is wide */
+#search-results .r-name { font-weight: 600; font-size: 0.92rem; overflow-wrap: anywhere; }
+#search-results .r-sub { color: var(--text-dim); font-size: 0.8rem; overflow-wrap: anywhere; }
 #search-results .r-empty { color: var(--text-dim); cursor: default; }
 #search-results .r-empty:hover { background: none; }
 
