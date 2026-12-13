@@ -6,7 +6,8 @@
 import { App } from '@modelcontextprotocol/ext-apps';
 import * as bridge from './bridge.js';
 import * as store from './store/store.js';
-import { initCanvas, render, centerOn } from './viz/canvas.js';
+import { initCanvas, render, centerOn, fitToView, redistribute } from './viz/canvas.js';
+import { pairLines } from './viz/layout.js';
 import { renderLegend } from './viz/legend.js';
 import { initPanel, showPanel, hidePanel } from './ui/panel.js';
 import { initSearch } from './ui/search.js';
@@ -183,7 +184,7 @@ async function loadHistory(node: GraphNode) {
     node.timeline = { total, events };
     if (generation !== canvasGeneration) return; // Reset closed the panel; don't reopen it
     setStatus(`${node.label}: ${total} recorded change(s)`);
-    showPanel(node, { isFocus: node.id === store.getFocusId() });
+    openPanel(node);
   } catch (err) {
     if (generation === canvasGeneration) setStatus((err as Error).message, true);
   }
@@ -191,8 +192,36 @@ async function loadHistory(node: GraphNode) {
 
 // ---------- UI wiring ----------
 
+/**
+ * What joins a node to its neighbours on the canvas, as lines of text for the panel. The
+ * canvas names relationships only in a tooltip on hover, which a keyboard cannot raise.
+ */
+function relationshipsOf(node: GraphNode): string[] {
+  const snap = store.snapshot();
+  const byId = new Map(snap.nodes.map((n) => [n.id, n]));
+  const idOf = (end: string | GraphNode) => (typeof end === 'object' ? end.id : end);
+  // ends as node objects, so the lines carry labels whether or not d3 has resolved the edge yet
+  const resolve = (end: string | GraphNode) => byId.get(idOf(end)) ?? end;
+  const touching = snap.edges
+    .filter((e) => idOf(e.source) === node.id || idOf(e.target) === node.id)
+    .map((e) => ({ ...e, source: resolve(e.source), target: resolve(e.target) }));
+  return pairLines(touching).sort((a, b) => a.localeCompare(b));
+}
+
+function openPanel(node: GraphNode) {
+  showPanel(node, { isFocus: node.id === store.getFocusId(), relationships: relationshipsOf(node) });
+}
+
+function redistributeNow() {
+  const n = redistribute();
+  // no centerOn here: the canvas frames the new layout itself once it settles
+  if (n) setStatus(`Redistributed ${n} nodes`);
+}
+
 function onStoreChange(snapshot: StoreSnapshot) {
   render(snapshot);
+  // the layout is rebuilt around the focus; the overview has none to build it around
+  ($('redistribute-btn') as HTMLButtonElement).disabled = !snapshot.nodes.some((n) => n.id === snapshot.focusId);
   $('stat-nodes').textContent = `${snapshot.nodes.length} nodes`;
   $('stat-edges').textContent = `${snapshot.edges.length} edges`;
 
@@ -201,9 +230,7 @@ function onStoreChange(snapshot: StoreSnapshot) {
   renderLegend($('legend'), { presentKinds, presentNodeKinds });
 
   const sel = snapshot.nodes.find((n) => n.id === snapshot.selectedId);
-  if (sel && !$('panel').hidden) {
-    showPanel(sel, { isFocus: sel.id === snapshot.focusId });
-  }
+  if (sel && !$('panel').hidden) openPanel(sel);
 }
 
 /** Tab/endpoint changes re-expand the focus when its new dimension isn't cached yet. */
@@ -216,13 +243,14 @@ function initUi() {
   initCanvas($('canvas'), {
     onNodeClick: (node) => {
       store.setSelected(node.id);
-      showPanel(node, { isFocus: node.id === store.getFocusId() });
+      openPanel(node);
     },
     onNodeDblClick: (node) => flipContext(node),
     onBackgroundClick: () => {
       store.setSelected(null);
       hidePanel();
     },
+    neighbors: (id) => store.neighbors(id).map((n) => n.id),
   });
 
   initPanel({
@@ -237,6 +265,16 @@ function initUi() {
     onEndpointChange: reExpandFocus,
     onSinceChange: () => setStatus('Change window updated — applies to new fetches'),
     onReset: resetCanvas,
+  });
+  $('fit-btn').addEventListener('click', () => fitToView());
+  $('redistribute-btn').addEventListener('click', redistributeNow);
+  // R redistributes only while the graph itself has keyboard focus (the canvas, or a node
+  // in it), never from the toolbar, panel or search: a stray "r" from speech input
+  // elsewhere must not re-lay out the graph (WCAG 2.1.4)
+  $('canvas').addEventListener('keydown', (e) => {
+    if ((e.key !== 'r' && e.key !== 'R') || e.ctrlKey || e.metaKey || e.altKey) return;
+    e.preventDefault();
+    redistributeNow();
   });
   initSearch(loadAndFocus);
   initExpandToggle();

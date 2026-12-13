@@ -113,12 +113,17 @@ body {
 
 #context-picker select:focus { border-color: var(--accent); }
 
+/* Takes whatever the row has left and packs its controls to the right. The search box
+   gives way first (down to its basis); in a frame too narrow even for that, the controls
+   wrap onto a second line instead of running off the edge. */
 .toolbar-right {
-  margin-left: auto;
   display: flex;
+  flex: 1 1 auto;
+  flex-wrap: wrap;
+  justify-content: flex-end;
   align-items: center;
-  gap: 12px;
-  min-width: 0; /* may shrink below its content, so the search box can give way */
+  gap: 8px 12px;
+  min-width: 0;
 }
 
 /* ---------- Search ---------- */
@@ -127,7 +132,7 @@ body {
    search box gives way (260px down to 140px) before anything runs off a narrow frame.
    A width rather than a flex-basis: the group is sized from its children's intrinsic
    widths, and a basis alone leaves the box at the input's default width. */
-#search-box { position: relative; width: 260px; min-width: 140px; flex: 0 1 auto; }
+#search-box { position: relative; flex: 1 1 140px; min-width: 140px; max-width: 260px; }
 
 #search-input {
   width: 100%;
@@ -208,6 +213,8 @@ button.ghost {
 }
 
 button.ghost:hover { background: #4f8ef71a; }
+button.ghost:disabled { opacity: 0.35; cursor: default; }
+button.ghost:disabled:hover { background: transparent; }
 
 /* ---------- Stage / canvas ---------- */
 
@@ -217,6 +224,8 @@ button.ghost:hover { background: #4f8ef71a; }
 #stage { position: relative; flex: 1; min-height: 160px; }
 
 #canvas { position: absolute; inset: 0; }
+#canvas:focus { outline: none; }
+#canvas:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 
 #canvas svg { display: block; width: 100%; height: 100%; cursor: grab; }
 #canvas svg:active { cursor: grabbing; }
@@ -230,10 +239,54 @@ button.ghost:hover { background: #4f8ef71a; }
   user-select: none;
 }
 .node.focus text, .node.selected text { fill: var(--text); font-weight: 600; }
+/* semantic zoom: far out, labels would be a smear — keep the focus, the selection and
+   whatever the pointer is on */
+.zoomed-out .node:not(.focus):not(.selected):not(.hover):not(:focus-visible):not(.kbd) .node-label { display: none; }
 
 .edge { stroke-opacity: 0.55; }
-.edge.dim { stroke-opacity: 0.08; }
-.node.dim { opacity: 0.15; }
+/* .dim is the legend's filter, .dim-hover the hover spotlight; separate classes so they compose */
+.edge.dim, .edge.dim-hover { stroke-opacity: 0.08; }
+.edge.hovered { stroke-opacity: 1; stroke-width: 3px; }
+/* a wide invisible line over each pair of linked nodes: the drawn edge is too thin to hover */
+.edge-hit {
+  stroke: transparent;
+  stroke-width: 12px;
+  vector-effect: non-scaling-stroke;
+  pointer-events: stroke;
+  cursor: help;
+}
+/* The pointer can move onto the tooltip to read it (and select from it); see the linger
+   in viz/canvas.ts. */
+.edge-tip {
+  position: absolute;
+  z-index: 5;
+  cursor: default;
+  user-select: text;
+  max-width: 360px;
+  padding: 5px 9px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg-overlay);
+  color: var(--text);
+  box-shadow: var(--shadow);
+  font-size: 0.78rem;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+.edge-tip[hidden] { display: none; }
+.node.dim, .node.dim-hover { opacity: 0.15; }
+.node.hover text, .node:focus-visible text, .node.kbd text { fill: var(--text); }
+/* keyboard focus: an svg <g> does not take a box outline in every engine, so ring the body.
+   .kbd is the same ring on the focused node's copy in the raised layer. */
+.node:focus { outline: none; }
+.node:focus-visible circle.body, .node.kbd circle.body { stroke: var(--accent); stroke-width: 3px; }
+/* The raised layer paints a few nodes a second time, above the rest (syncRaised in
+   viz/canvas.ts). The copy is for the eye only; the node under it goes transparent but is
+   still what the pointer and the keyboard act on. A dimmed node is not worth raising, so
+   its copy is dropped and the node shows through at its dimmed opacity. */
+.raised { pointer-events: none; }
+.raised > .node.dim, .raised > .node.dim-hover { display: none; }
+.nodes:not(.raised) > .node.has-copy:not(.dim):not(.dim-hover) { opacity: 0; }
 
 /* ---------- Welcome ---------- */
 
@@ -347,6 +400,25 @@ button.ghost:hover { background: #4f8ef71a; }
 .panel-attrs dd { margin: 2px 0 0; font-size: 0.9rem; word-wrap: break-word; }
 
 #panel .sub { color: var(--text-dim); font-size: 0.82rem; line-height: 1.45; }
+
+/* ---------- Relationships (what joins the node to its neighbours on the canvas) ---------- */
+
+.panel-rels { margin-top: 14px; }
+.panel-rels summary {
+  color: var(--text-dim);
+  font-size: 0.72rem;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  cursor: pointer;
+}
+.panel-rels summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.panel-rels ul { list-style: none; margin: 6px 0 0; padding: 0; }
+.panel-rels li {
+  padding: 5px 0;
+  border-top: 1px solid var(--border);
+  font-size: 0.82rem;
+  overflow-wrap: anywhere;
+}
 
 /* ---------- Timeline (change history in the panel) ---------- */
 
