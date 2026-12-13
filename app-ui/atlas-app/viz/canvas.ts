@@ -7,7 +7,17 @@
 import * as d3 from 'd3';
 import { edgeColor } from './colors.js';
 import { installDefs, drawNode, radiusOf } from './nodes.js';
-import { computeRings, outsideView, placeNewNodes, ringRadiusOf, type Bounds, type Rings } from './layout.js';
+import {
+  computeRings,
+  outsideView,
+  pairEdges,
+  pairLines,
+  placeNewNodes,
+  ringRadiusOf,
+  type Bounds,
+  type EdgePair,
+  type Rings,
+} from './layout.js';
 import type { EdgeKind, GraphEdge, GraphNode, NodeKind, StoreSnapshot } from '../types.js';
 
 const LINK_DISTANCE: Record<EdgeKind, number> = {
@@ -44,7 +54,9 @@ interface CanvasCallbacks {
 let svg: d3.Selection<SVGSVGElement, unknown, null, undefined>;
 let viewport: d3.Selection<SVGGElement, unknown, null, undefined>;
 let edgeLayer: d3.Selection<SVGGElement, unknown, null, undefined>;
+let edgeHitLayer: d3.Selection<SVGGElement, unknown, null, undefined>;
 let nodeLayer: d3.Selection<SVGGElement, unknown, null, undefined>;
+let edgeTip: d3.Selection<HTMLDivElement, unknown, null, undefined>; // the edge hover tooltip, a div over the svg
 let simulation: d3.Simulation<GraphNode, GraphEdge>;
 let zoomBehavior: d3.ZoomBehavior<SVGSVGElement, unknown>;
 let handlers: CanvasCallbacks = {};
@@ -89,6 +101,8 @@ export function initCanvas(container: HTMLElement, callbacks: CanvasCallbacks = 
 
   viewport = svg.append('g').attr('class', 'viewport');
   edgeLayer = viewport.append('g').attr('class', 'edges');
+  edgeHitLayer = viewport.append('g').attr('class', 'edge-hits'); // under the nodes, so a node always wins the pointer
+  edgeTip = d3.select(container).append('div').attr('class', 'edge-tip').attr('role', 'tooltip').property('hidden', true);
   nodeLayer = viewport.append('g').attr('class', 'nodes');
 
   zoomBehavior = d3
@@ -98,11 +112,14 @@ export function initCanvas(container: HTMLElement, callbacks: CanvasCallbacks = 
       if (event.sourceEvent) userAdjusted = true; // real gesture, not our own transition
       viewport.attr('transform', event.transform);
       viewport.classed('zoomed-out', event.transform.k < LABEL_MIN_SCALE);
+      hideEdgeTip(); // the edge has moved out from under the pointer
     });
 
   svg.call(zoomBehavior).on('dblclick.zoom', null);
   svg.on('click', (event) => {
-    if (event.target === svg.node()) handlers.onBackgroundClick?.();
+    // the invisible hover line over an edge is background as far as a click is concerned
+    const target = event.target as Element;
+    if (target === svg.node() || target.classList.contains('edge-hit')) handlers.onBackgroundClick?.();
   });
 
   simulation = d3
@@ -283,6 +300,13 @@ function tick() {
     .attr('y1', (d) => (d.source as GraphNode).y ?? 0)
     .attr('x2', (d) => (d.target as GraphNode).x ?? 0)
     .attr('y2', (d) => (d.target as GraphNode).y ?? 0);
+  // every edge of a pair joins the same two nodes, so the first one positions the hit line
+  edgeHitLayer
+    .selectAll<SVGLineElement, EdgePair>('line')
+    .attr('x1', (d) => (d.edges[0].source as GraphNode).x ?? 0)
+    .attr('y1', (d) => (d.edges[0].source as GraphNode).y ?? 0)
+    .attr('x2', (d) => (d.edges[0].target as GraphNode).x ?? 0)
+    .attr('y2', (d) => (d.edges[0].target as GraphNode).y ?? 0);
   nodeLayer.selectAll<SVGGElement, GraphNode>('g.node').attr('transform', (d) => `translate(${d.x},${d.y})`);
 }
 
@@ -349,13 +373,56 @@ function raise(match: (d: GraphNode) => boolean) {
   nodeLayer.selectAll<SVGGElement, GraphNode>('g.node').filter(match).raise();
 }
 
-function applyFilters() {
+/** True when the legend has filtered this edge out: its own kind, or the kind of either end. */
+function edgeFiltered(d: GraphEdge): boolean {
   const { edgeKinds, nodeKinds } = currentFilters;
   const kindOf = (endpoint: string | GraphNode): NodeKind | '' => (typeof endpoint === 'object' ? endpoint.kind : '');
+  return edgeKinds.has(d.kind) || nodeKinds.has(kindOf(d.source) as NodeKind) || nodeKinds.has(kindOf(d.target) as NodeKind);
+}
+
+function applyFilters() {
+  const { nodeKinds } = currentFilters;
   nodeLayer.selectAll<SVGGElement, GraphNode>('g.node').classed('dim', (d) => nodeKinds.has(d.kind));
-  edgeLayer
-    .selectAll<SVGLineElement, GraphEdge>('line')
-    .classed('dim', (d) => edgeKinds.has(d.kind) || nodeKinds.has(kindOf(d.source) as NodeKind) || nodeKinds.has(kindOf(d.target) as NodeKind));
+  edgeLayer.selectAll<SVGLineElement, GraphEdge>('line').classed('dim', edgeFiltered);
+}
+
+/**
+ * Hovering an edge names it: which way it points and, for navigation properties, what each
+ * one is called — the lines themselves carry no labels. Edges the legend has filtered out
+ * are left out, and a pair with nothing else on it shows no tooltip at all.
+ */
+function showEdgeTip(event: MouseEvent, pair: EdgePair) {
+  if (dragging) return;
+  const shown = pair.edges.filter((e) => !edgeFiltered(e));
+  if (!shown.length) return;
+  const ids = new Set(shown.map((e) => e.id));
+  edgeLayer.selectAll<SVGLineElement, GraphEdge>('line').classed('hovered', (d) => ids.has(d.id));
+  edgeTip
+    .property('hidden', false)
+    .selectAll<HTMLDivElement, string>('div')
+    .data(pairLines(shown))
+    .join('div')
+    .text((line) => line);
+  moveEdgeTip(event);
+}
+
+function moveEdgeTip(event: MouseEvent) {
+  if (edgeTip.property('hidden')) return;
+  const tipNode = edgeTip.node()!;
+  const box = (tipNode.parentNode as HTMLElement).getBoundingClientRect();
+  const tip = tipNode.getBoundingClientRect();
+  // beside the pointer, flipped to stay inside the canvas
+  let x = event.clientX - box.left + 14;
+  let y = event.clientY - box.top + 14;
+  if (x + tip.width > box.width - 4) x = event.clientX - box.left - tip.width - 10;
+  if (y + tip.height > box.height - 4) y = event.clientY - box.top - tip.height - 10;
+  edgeTip.style('left', `${Math.max(4, x)}px`).style('top', `${Math.max(4, y)}px`);
+}
+
+function hideEdgeTip() {
+  if (!edgeTip || edgeTip.property('hidden')) return;
+  edgeTip.property('hidden', true);
+  edgeLayer.selectAll('line.hovered').classed('hovered', false);
 }
 
 /** Re-join the store snapshot into the SVG and reheat the simulation. */
@@ -381,6 +448,21 @@ export function render(snapshot: StoreSnapshot) {
     .attr('class', 'edge')
     .attr('stroke', (d) => edgeColor(d.kind))
     .attr('stroke-width', 1.5);
+
+  // One hover target per pair of linked nodes, not per edge: parallel edges are drawn on
+  // top of each other, so the pointer could only ever reach the last of them.
+  hideEdgeTip(); // the class reset above dropped the highlight; drop the tooltip with it
+  edgeHitLayer
+    .selectAll<SVGLineElement, EdgePair>('line')
+    .data(pairEdges(edges), (d) => d.id)
+    .join((enter) =>
+      enter
+        .append('line')
+        .attr('class', 'edge-hit')
+        .on('mouseenter', showEdgeTip)
+        .on('mousemove', moveEdgeTip)
+        .on('mouseleave', hideEdgeTip),
+    );
 
   nodeLayer
     .selectAll<SVGGElement, GraphNode>('g.node')

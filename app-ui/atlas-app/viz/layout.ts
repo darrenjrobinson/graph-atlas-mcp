@@ -109,3 +109,47 @@ export interface Bounds {
 export function outsideView(b: Bounds, { k, x, y }: { k: number; x: number; y: number }, width: number, height: number): boolean {
   return b.x0 * k + x < 0 || b.y0 * k + y < 0 || b.x1 * k + x > width || b.y1 * k + y > height;
 }
+
+/** Every relationship drawn between one pair of nodes, whichever way each points. */
+export interface EdgePair {
+  id: string;
+  edges: GraphEdge[];
+}
+
+/**
+ * Group edges by the two nodes they join. Several edges between the same two nodes are
+ * drawn as coincident lines (one per navigation property, say), so the pointer cannot tell
+ * them apart: the canvas gives each pair one hover target and lists everything on it.
+ * A node's edge to itself has no length to hover and is left out.
+ */
+export function pairEdges(edges: GraphEdge[]): EdgePair[] {
+  const pairs = new Map<string, EdgePair>();
+  for (const e of edges) {
+    const a = idOf(e.source);
+    const b = idOf(e.target);
+    if (a === b) continue;
+    const id = a < b ? `${a}\n${b}` : `${b}\n${a}`;
+    const pair = pairs.get(id);
+    if (pair) pair.edges.push(e);
+    else pairs.set(id, { id, edges: [e] });
+  }
+  return [...pairs.values()];
+}
+
+/**
+ * One line of text per direction and kind: "group → directoryObject · members, owners".
+ * Ends are named by their label once d3 has resolved them to nodes, by their id before.
+ */
+export function pairLines(edges: GraphEdge[]): string[] {
+  const nameOf = (endpoint: string | GraphNode): string => (typeof endpoint === 'object' ? endpoint.label : endpoint);
+  const lines = new Map<string, { from: string; to: string; labels: Set<string> }>();
+  for (const e of edges) {
+    const key = `${idOf(e.source)}\n${idOf(e.target)}\n${e.kind}`;
+    const line = lines.get(key);
+    if (line) line.labels.add(e.label);
+    else lines.set(key, { from: nameOf(e.source), to: nameOf(e.target), labels: new Set([e.label]) });
+  }
+  return [...lines.values()].map(
+    ({ from, to, labels }) => `${from} → ${to} · ${[...labels].sort((x, y) => x.localeCompare(y)).join(', ')}`,
+  );
+}

@@ -237,6 +237,31 @@ button.ghost:hover { background: #4f8ef71a; }
 .edge { stroke-opacity: 0.55; }
 /* .dim is the legend's filter, .dim-hover the hover spotlight; separate classes so they compose */
 .edge.dim, .edge.dim-hover { stroke-opacity: 0.08; }
+.edge.hovered { stroke-opacity: 1; stroke-width: 3px; }
+/* a wide invisible line over each pair of linked nodes: the drawn edge is too thin to hover */
+.edge-hit {
+  stroke: transparent;
+  stroke-width: 12px;
+  vector-effect: non-scaling-stroke;
+  pointer-events: stroke;
+  cursor: help;
+}
+.edge-tip {
+  position: absolute;
+  z-index: 5;
+  pointer-events: none;
+  max-width: 360px;
+  padding: 5px 9px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg-overlay);
+  color: var(--text);
+  box-shadow: var(--shadow);
+  font-size: 0.78rem;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+.edge-tip[hidden] { display: none; }
 .node.dim, .node.dim-hover { opacity: 0.15; }
 .node.hover text { fill: var(--text); }
 
