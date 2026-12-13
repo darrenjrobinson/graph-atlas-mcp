@@ -213,14 +213,42 @@ export function initCanvas(container: HTMLElement, callbacks: CanvasCallbacks = 
   }
 }
 
-/** Bounding box of the positioned nodes, padded for radius and label; null when empty. */
+/**
+ * The box round everything drawn for the positioned nodes: rings, body and label, as
+ * rendered, since a label is centred under its node and can reach well past it on either
+ * side. Labels hidden by semantic zoom are measured as if showing, because a fit can bring
+ * the zoom back to where they do. Null when the canvas is empty.
+ */
 function graphBounds(): Bounds | null {
-  const placed = simulation.nodes().filter((n) => Number.isFinite(n.x) && Number.isFinite(n.y));
-  if (!placed.length) return null;
-  const [x0, x1] = d3.extent(placed, (n) => n.x!) as [number, number];
-  const [y0, y1] = d3.extent(placed, (n) => n.y!) as [number, number];
-  const pad = 30;
-  return { x0: x0 - pad, x1: x1 + pad, y0: y0 - pad, y1: y1 + pad };
+  const live = new Set(simulation.nodes()); // not the ones still fading out
+  let b: Bounds | null = null;
+  const zoomedOut = viewport.classed('zoomed-out');
+  viewport.classed('zoomed-out', false);
+  try {
+    nodeLayer.selectAll<SVGGElement, GraphNode>('g.node').each(function (d) {
+      if (!live.has(d) || !Number.isFinite(d.x) || !Number.isFinite(d.y)) return;
+      const r = radiusOf(d, d.id === lastFocusId);
+      let box = { x: -r, y: -r, width: 2 * r, height: 2 * r };
+      try {
+        // in the node's own space, so relative to its centre
+        const drawn = this.getBBox();
+        if (drawn.width > 0 && drawn.height > 0) box = drawn;
+      } catch {
+        // getBBox needs a rendered SVG; the body's circle will do for a hidden canvas
+      }
+      const x0 = d.x! + box.x;
+      const y0 = d.y! + box.y;
+      const x1 = x0 + box.width;
+      const y1 = y0 + box.height;
+      b = b ? { x0: Math.min(b.x0, x0), y0: Math.min(b.y0, y0), x1: Math.max(b.x1, x1), y1: Math.max(b.y1, y1) } : { x0, y0, x1, y1 };
+    });
+  } finally {
+    viewport.classed('zoomed-out', zoomedOut);
+  }
+  if (!b) return null;
+  const pad = 6; // getBBox leaves out stroke widths and the focus ring's glow
+  const { x0, y0, x1, y1 }: Bounds = b;
+  return { x0: x0 - pad, y0: y0 - pad, x1: x1 + pad, y1: y1 + pad };
 }
 
 /** True when any part of the graph lies outside the viewport at the current pan and zoom. */
