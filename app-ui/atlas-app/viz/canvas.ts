@@ -77,6 +77,9 @@ let userAdjusted = false; // user panned/zoomed since our last fit
 let hoverId: string | null = null;
 let dragging = false;
 
+// what a screen reader calls each kind of node
+const KIND_NAMES: Record<string, string> = { EntityType: 'Entity', Permission: 'Permission', Role: 'Role' };
+
 const DBLCLICK_MS = 450;
 const FADE_IN_MS = 300;
 const FADE_OUT_MS = 200;
@@ -366,7 +369,25 @@ function applyHover() {
   edgeLayer
     .selectAll<SVGLineElement, GraphEdge>('line')
     .classed('dim-hover', (d) => keep !== null && idOf(d.source) !== hoverId && idOf(d.target) !== hoverId);
-  if (hoverId) raise((d) => d.id === hoverId);
+  if (hoverId) keepingFocus(() => raise((d) => d.id === hoverId));
+}
+
+/**
+ * Run fn, then hand keyboard focus back if fn moved the focused element. Moving a focused
+ * element in the DOM drops focus to <body>, and the canvas moves nodes all the time:
+ * raise() puts the focus, selection and hovered node on top, and the next join() re-orders
+ * them back. Selecting a node from the keyboard (select, then re-render) would otherwise
+ * lose focus at once, and Enter, F and R would stop working.
+ */
+function keepingFocus<T>(fn: () => T): T {
+  const active = document.activeElement as (Element & { focus?: (options?: FocusOptions) => void }) | null;
+  try {
+    return fn();
+  } finally {
+    if (active && active !== document.activeElement && active.isConnected) {
+      active.focus?.({ preventScroll: true });
+    }
+  }
 }
 
 /** Bring matching nodes to the top of the paint order so their labels are never covered. */
@@ -428,6 +449,10 @@ function hideEdgeTip() {
 
 /** Re-join the store snapshot into the SVG and reheat the simulation. */
 export function render(snapshot: StoreSnapshot) {
+  keepingFocus(() => draw(snapshot));
+}
+
+function draw(snapshot: StoreSnapshot) {
   const { nodes, edges, focusId } = snapshot;
   const hasFocus = focusId != null;
   const maxHop = nodes.reduce((m, n) => (n.hop !== Infinity && n.hop !== undefined && n.hop > m ? n.hop : m), 1);
@@ -470,7 +495,7 @@ export function render(snapshot: StoreSnapshot) {
     .data(nodes, (d) => d.id)
     .join(
       (enter) => {
-        const g = enter.append('g').attr('class', 'node').attr('opacity', 0);
+        const g = enter.append('g').attr('class', 'node').attr('tabindex', 0).attr('role', 'button').attr('opacity', 0);
         g.transition('fade').duration(FADE_IN_MS).attr('opacity', 1);
         g.call(dragBehavior());
         // Double-click is detected from two clicks on the same node rather
@@ -497,6 +522,15 @@ export function render(snapshot: StoreSnapshot) {
           hoverId = null;
           applyHover();
         });
+        g.on('keydown', (event: KeyboardEvent, d) => {
+          if (event.key === 'Enter' || event.key === ' ') {
+            event.preventDefault(); // Space must not scroll the host page
+            handlers.onNodeClick?.(d);
+          } else if ((event.key === 'f' || event.key === 'F') && !event.ctrlKey && !event.metaKey && !event.altKey) {
+            event.preventDefault();
+            handlers.onNodeDblClick?.(d); // flip context
+          }
+        });
         return g;
       },
       (update) => update.interrupt('fade').attr('opacity', 1),
@@ -504,6 +538,8 @@ export function render(snapshot: StoreSnapshot) {
     )
     .classed('focus', (d) => d.id === focusId)
     .classed('selected', (d) => d.id === snapshot.selectedId)
+    // on the merged selection so it tracks label changes
+    .attr('aria-label', (d) => `${KIND_NAMES[d.kind] ?? d.kind}: ${d.label}`)
     .call(drawNode, { focusId, maxHop, hasFocus });
 
   // the focus and the selection sit on top so their labels are never covered

@@ -236,7 +236,7 @@ button.ghost:disabled:hover { background: transparent; }
 .node.focus text, .node.selected text { fill: var(--text); font-weight: 600; }
 /* semantic zoom: far out, labels would be a smear — keep the focus, the selection and
    whatever the pointer is on */
-.zoomed-out .node:not(.focus):not(.selected):not(.hover) .node-label { display: none; }
+.zoomed-out .node:not(.focus):not(.selected):not(.hover):not(:focus-visible) .node-label { display: none; }
 
 .edge { stroke-opacity: 0.55; }
 /* .dim is the legend's filter, .dim-hover the hover spotlight; separate classes so they compose */
@@ -267,7 +267,10 @@ button.ghost:disabled:hover { background: transparent; }
 }
 .edge-tip[hidden] { display: none; }
 .node.dim, .node.dim-hover { opacity: 0.15; }
-.node.hover text { fill: var(--text); }
+.node.hover text, .node:focus-visible text { fill: var(--text); }
+/* keyboard focus: an svg <g> does not take a box outline in every engine, so ring the body */
+.node:focus { outline: none; }
+.node:focus-visible circle.body { stroke: var(--accent); stroke-width: 3px; }
 
 /* ---------- Welcome ---------- */
 
