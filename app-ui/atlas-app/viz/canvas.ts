@@ -37,6 +37,8 @@ interface CanvasCallbacks {
   onNodeClick?: (node: GraphNode) => void;
   onNodeDblClick?: (node: GraphNode) => void;
   onBackgroundClick?: () => void;
+  /** Ids of the nodes linked to this one — asked for on hover, so the canvas needs no store. */
+  neighbors?: (id: string) => string[];
 }
 
 let svg: d3.Selection<SVGSVGElement, unknown, null, undefined>;
@@ -58,6 +60,9 @@ let lastClick: { id: string | null; t: number } = { id: null, t: 0 };
 let lastCenterId: string | null = null; // last programmatic center target
 let lastFitSize = { w: 0, h: 0 }; // rect size at the last successful fit
 let userAdjusted = false; // user panned/zoomed since our last fit
+
+let hoverId: string | null = null;
+let dragging = false;
 
 const DBLCLICK_MS = 450;
 const FADE_IN_MS = 300;
@@ -232,6 +237,7 @@ function dragBehavior() {
     .on('drag', (event, d) => {
       if (!heated) {
         heated = true;
+        dragging = true;
         if (!event.active) simulation.alphaTarget(0.3).restart();
       }
       d.fx = event.x;
@@ -240,6 +246,7 @@ function dragBehavior() {
     })
     .on('end', (event, d) => {
       if (heated && !event.active) simulation.alphaTarget(0);
+      dragging = false;
       if (d === lastFocusNode) return; // the focus stays pinned as the ring centre
       // A real drag pins the node where it was dropped — the point of dragging is
       // to rearrange the layout, and releasing it back to the simulation would
@@ -254,6 +261,28 @@ function dragBehavior() {
 export function setFilters(filters: { edgeKinds: Set<EdgeKind>; nodeKinds: Set<NodeKind> }) {
   currentFilters = filters;
   applyFilters();
+}
+
+/**
+ * Hover spotlight: everything outside the hovered node's neighbourhood dims. A class of its
+ * own rather than the legend's .dim, so the two compose.
+ */
+function applyHover() {
+  const keep = hoverId ? new Set([hoverId, ...(handlers.neighbors?.(hoverId) ?? [])]) : null;
+  const idOf = (end: string | GraphNode) => (typeof end === 'object' ? end.id : end);
+  nodeLayer
+    .selectAll<SVGGElement, GraphNode>('g.node')
+    .classed('hover', (d) => d.id === hoverId)
+    .classed('dim-hover', (d) => keep !== null && !keep.has(d.id));
+  edgeLayer
+    .selectAll<SVGLineElement, GraphEdge>('line')
+    .classed('dim-hover', (d) => keep !== null && idOf(d.source) !== hoverId && idOf(d.target) !== hoverId);
+  if (hoverId) raise((d) => d.id === hoverId);
+}
+
+/** Bring matching nodes to the top of the paint order so their labels are never covered. */
+function raise(match: (d: GraphNode) => boolean) {
+  nodeLayer.selectAll<SVGGElement, GraphNode>('g.node').filter(match).raise();
 }
 
 function applyFilters() {
@@ -312,6 +341,15 @@ export function render(snapshot: StoreSnapshot) {
           }
         });
         g.on('dblclick', (event: Event) => event.stopPropagation());
+        g.on('mouseenter', (_event: Event, d) => {
+          if (dragging) return; // the pointer crosses other nodes mid-drag
+          hoverId = d.id;
+          applyHover();
+        });
+        g.on('mouseleave', () => {
+          hoverId = null;
+          applyHover();
+        });
         return g;
       },
       (update) => update.interrupt('fade').attr('opacity', 1),
@@ -320,6 +358,9 @@ export function render(snapshot: StoreSnapshot) {
     .classed('focus', (d) => d.id === focusId)
     .classed('selected', (d) => d.id === snapshot.selectedId)
     .call(drawNode, { focusId, maxHop, hasFocus });
+
+  // the focus and the selection sit on top so their labels are never covered
+  raise((d) => d.id === focusId || d.id === snapshot.selectedId);
 
   // Reheat only on structural change or a context flip — selection/theme re-renders
   // must leave positions alone or a double-click's first click scatters the
@@ -347,6 +388,8 @@ export function render(snapshot: StoreSnapshot) {
   }
 
   applyFilters();
+  if (hoverId && !nodes.some((n) => n.id === hoverId)) hoverId = null; // the hovered node left the canvas
+  applyHover();
 }
 
 /**
