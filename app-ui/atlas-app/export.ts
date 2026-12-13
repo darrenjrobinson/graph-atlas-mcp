@@ -94,6 +94,10 @@ const MAX_SIDE = 8192; // stay under browsers' canvas limits
  * Rasterise the whole graph to a PNG (base64, no data: prefix), not only the part in view.
  * Styles are copied from the live elements, so the theme and the legend filters come out as
  * they look; labels hidden by semantic zoom are shown, since the image has room for them.
+ *
+ * The drawing is copied before the first await, so the image is of the graph as it stood
+ * when this was called, whatever changes while it renders. Callers rely on that to keep the
+ * image and the JSON beside it in step: keep the copy ahead of any await.
  */
 export async function exportPng(frame: ExportFrame, { background, scale = 2 }: { background?: string; scale?: number } = {}): Promise<string> {
   const { svg, viewport, bounds } = frame;

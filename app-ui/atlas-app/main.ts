@@ -188,30 +188,41 @@ function syncExportButton() {
   }
 }
 
+// An export is under way: from the click until the host has answered the download request.
+let exporting = false;
+
+/** Export needs something to export, and only one runs at a time. */
+function syncExportDisabled(nodeCount = store.snapshot().nodes.length) {
+  ($('export-btn') as HTMLButtonElement).disabled = exporting || nodeCount === 0;
+}
+
 /** One host download: the graph as a PNG and as JSON, named after the focus. */
 async function exportGraph() {
+  if (exporting) return;
   const frame = getExportFrame();
   if (!frame) return;
-  const btn = $('export-btn') as HTMLButtonElement;
-  btn.disabled = true;
+  exporting = true;
+  syncExportDisabled();
   setStatus('Preparing export…');
   try {
+    // Everything the two files say is taken here, before the first await. The snapshot
+    // holds the live node objects, so a focus or toolbar change while the image renders
+    // would otherwise put new hops and a new change window beside the old picture.
+    // exportPng copies the drawing before it first waits, so the image is of this moment too.
     const snap = store.snapshot();
     const focus = snap.nodes.find((n) => n.id === snap.focusId);
     const name = exportBaseName(focus?.label);
+    const json = JSON.stringify(
+      buildExportJson({ snapshot: snap, view: getView(), endpoint: getEndpoint(), changesSince: getSince(), version: __ATLAS_VERSION__ }),
+      null,
+      2,
+    );
     const background = getComputedStyle(document.documentElement).getPropertyValue('--bg').trim() || '#0e1117';
     const png = await exportPng(frame, { background });
-    const json = buildExportJson({
-      snapshot: snap,
-      view: getView(),
-      endpoint: getEndpoint(),
-      changesSince: getSince(),
-      version: __ATLAS_VERSION__,
-    });
     const { isError } = await app.downloadFile({
       contents: [
         { type: 'resource', resource: { uri: `file:///${name}.png`, mimeType: 'image/png', blob: png } },
-        { type: 'resource', resource: { uri: `file:///${name}.json`, mimeType: 'application/json', text: JSON.stringify(json, null, 2) } },
+        { type: 'resource', resource: { uri: `file:///${name}.json`, mimeType: 'application/json', text: json } },
       ],
     });
     setStatus(isError ? 'Export cancelled' : `Exported ${name}.png and .json`);
@@ -219,7 +230,8 @@ async function exportGraph() {
     console.error(err);
     setStatus(`Export failed: ${err instanceof Error ? err.message : String(err)}`, true);
   } finally {
-    btn.disabled = store.snapshot().nodes.length === 0;
+    exporting = false;
+    syncExportDisabled();
   }
 }
 
@@ -269,7 +281,7 @@ function onStoreChange(snapshot: StoreSnapshot) {
   render(snapshot);
   // the layout is rebuilt around the focus; the overview has none to build it around
   ($('redistribute-btn') as HTMLButtonElement).disabled = !snapshot.nodes.some((n) => n.id === snapshot.focusId);
-  ($('export-btn') as HTMLButtonElement).disabled = snapshot.nodes.length === 0;
+  syncExportDisabled(snapshot.nodes.length);
   $('stat-nodes').textContent = `${snapshot.nodes.length} nodes`;
   $('stat-edges').textContent = `${snapshot.edges.length} edges`;
 
