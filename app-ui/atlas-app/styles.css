@@ -241,7 +241,7 @@ button.ghost:disabled:hover { background: transparent; }
 .node.focus text, .node.selected text { fill: var(--text); font-weight: 600; }
 /* semantic zoom: far out, labels would be a smear — keep the focus, the selection and
    whatever the pointer is on */
-.zoomed-out .node:not(.focus):not(.selected):not(.hover):not(:focus-visible) .node-label { display: none; }
+.zoomed-out .node:not(.focus):not(.selected):not(.hover):not(:focus-visible):not(.kbd) .node-label { display: none; }
 
 .edge { stroke-opacity: 0.55; }
 /* .dim is the legend's filter, .dim-hover the hover spotlight; separate classes so they compose */
@@ -275,10 +275,18 @@ button.ghost:disabled:hover { background: transparent; }
 }
 .edge-tip[hidden] { display: none; }
 .node.dim, .node.dim-hover { opacity: 0.15; }
-.node.hover text, .node:focus-visible text { fill: var(--text); }
-/* keyboard focus: an svg <g> does not take a box outline in every engine, so ring the body */
+.node.hover text, .node:focus-visible text, .node.kbd text { fill: var(--text); }
+/* keyboard focus: an svg <g> does not take a box outline in every engine, so ring the body.
+   .kbd is the same ring on the focused node's copy in the raised layer. */
 .node:focus { outline: none; }
-.node:focus-visible circle.body { stroke: var(--accent); stroke-width: 3px; }
+.node:focus-visible circle.body, .node.kbd circle.body { stroke: var(--accent); stroke-width: 3px; }
+/* The raised layer paints a few nodes a second time, above the rest (syncRaised in
+   viz/canvas.ts). The copy is for the eye only; the node under it goes transparent but is
+   still what the pointer and the keyboard act on. A dimmed node is not worth raising, so
+   its copy is dropped and the node shows through at its dimmed opacity. */
+.raised { pointer-events: none; }
+.raised > .node.dim, .raised > .node.dim-hover { display: none; }
+.nodes:not(.raised) > .node.has-copy:not(.dim):not(.dim-hover) { opacity: 0; }
 
 /* ---------- Welcome ---------- */
 

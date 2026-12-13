@@ -57,6 +57,7 @@ let viewport: d3.Selection<SVGGElement, unknown, null, undefined>;
 let edgeLayer: d3.Selection<SVGGElement, unknown, null, undefined>;
 let edgeHitLayer: d3.Selection<SVGGElement, unknown, null, undefined>;
 let nodeLayer: d3.Selection<SVGGElement, unknown, null, undefined>;
+let raisedLayer: d3.Selection<SVGGElement, unknown, null, undefined>; // copies painted on top; see syncRaised
 let edgeTip: d3.Selection<HTMLDivElement, unknown, null, undefined>; // the edge hover tooltip, a div over the svg
 let simulation: d3.Simulation<GraphNode, GraphEdge>;
 let zoomBehavior: d3.ZoomBehavior<SVGSVGElement, unknown>;
@@ -76,13 +77,16 @@ let userAdjusted = false; // user panned/zoomed since our last fit
 
 let hoverId: string | null = null;
 let dragging = false;
+let selectedId: string | null = null;
+let kbdFocusId: string | null = null; // the node showing a keyboard focus ring, if any
+let drawContext: { focusId: string | null; maxHop: number; hasFocus: boolean } = { focusId: null, maxHop: 1, hasFocus: false };
 
 // The edge tooltip. It can be long (every relationship between two nodes), so it must be
 // readable at leisure: it lingers after the pointer leaves the edge, stays while the pointer
 // is on the tooltip itself, and Escape dismisses it without moving the pointer.
 const TIP_LINGER_MS = 300;
 let tipPairId: string | null = null; // the pair the tooltip is showing
-let overPairId: string | null = null; // the pair the pointer is on
+let overPair: { pair: EdgePair; at: MouseEvent } | null = null; // the pair the pointer is on, and where
 let tipDismissedId: string | null = null; // dismissed with Escape: quiet until the pointer leaves that edge
 let tipHideTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -125,10 +129,26 @@ export function initCanvas(container: HTMLElement, callbacks: CanvasCallbacks = 
     .on('mouseleave', scheduleTipHide);
   document.addEventListener('keydown', (event) => {
     if (event.key !== 'Escape' || tipPairId === null) return;
-    tipDismissedId = overPairId; // or the next mousemove on the edge would bring it straight back
+    tipDismissedId = overPair?.pair.id ?? null; // or the next mousemove on the edge would bring it straight back
     hideEdgeTip();
   });
   nodeLayer = viewport.append('g').attr('class', 'nodes');
+  raisedLayer = viewport.append('g').attr('class', 'nodes raised').attr('aria-hidden', 'true');
+  // Which node, if any, is showing a keyboard focus ring: its copy has to show one too.
+  // Listened for on the container and not on the node layer, because Chromium makes an
+  // SVG element focusable once it has a focus listener, which would add a tab stop.
+  d3.select(container)
+    .on('focusin', (event: FocusEvent) => {
+      const el = (event.target as Element).closest('g.node');
+      let ringed = false;
+      try {
+        ringed = el?.matches(':focus-visible') ?? false;
+      } catch {
+        // an engine without :focus-visible draws no ring to copy
+      }
+      setKeyboardFocus(ringed && el ? d3.select<Element, GraphNode>(el).datum().id : null);
+    })
+    .on('focusout', () => setKeyboardFocus(null));
 
   zoomBehavior = d3
     .zoom<SVGSVGElement, unknown>()
@@ -360,8 +380,11 @@ function tick() {
     .attr('y1', (d) => (d.edges[0].source as GraphNode).y ?? 0)
     .attr('x2', (d) => (d.edges[0].target as GraphNode).x ?? 0)
     .attr('y2', (d) => (d.edges[0].target as GraphNode).y ?? 0);
-  nodeLayer.selectAll<SVGGElement, GraphNode>('g.node').attr('transform', (d) => `translate(${d.x},${d.y})`);
+  allNodes().attr('transform', (d) => `translate(${d.x},${d.y})`);
 }
+
+/** Every node element: the real ones and the copies in the raised layer. */
+const allNodes = () => viewport.selectAll<SVGGElement, GraphNode>('g.node');
 
 function dragBehavior() {
   // Heat the simulation only once real movement starts — a bare mousedown
@@ -412,37 +435,67 @@ export function setFilters(filters: { edgeKinds: Set<EdgeKind>; nodeKinds: Set<N
 function applyHover() {
   const keep = hoverId ? new Set([hoverId, ...(handlers.neighbors?.(hoverId) ?? [])]) : null;
   const idOf = (end: string | GraphNode) => (typeof end === 'object' ? end.id : end);
-  nodeLayer
-    .selectAll<SVGGElement, GraphNode>('g.node')
+  allNodes()
     .classed('hover', (d) => d.id === hoverId)
     .classed('dim-hover', (d) => keep !== null && !keep.has(d.id));
   edgeLayer
     .selectAll<SVGLineElement, GraphEdge>('line')
     .classed('dim-hover', (d) => keep !== null && idOf(d.source) !== hoverId && idOf(d.target) !== hoverId);
-  if (hoverId) keepingFocus(() => raise((d) => d.id === hoverId));
 }
 
 /**
- * Run fn, then hand keyboard focus back if fn moved the focused element. Moving a focused
- * element in the DOM drops focus to <body>, and the canvas moves nodes all the time:
- * raise() puts the focus, selection and hovered node on top, and the next join() re-orders
- * them back. Selecting a node from the keyboard (select, then re-render) would otherwise
- * lose focus at once, and Enter, F and R would stop working.
+ * The focus, the selection, the keyboard-focused node and the hovered node are painted
+ * above everything else, so their labels are never covered. SVG paints in document order,
+ * but moving the nodes themselves would move them in the tab order too: a node selected
+ * from the keyboard would jump to the end, and the next Tab would leave the graph. So the
+ * nodes stay put, and each of those few is drawn a second time in a layer on top. The copy
+ * is for the eye only (no pointer events, hidden from assistive technology, not a tab
+ * stop); the node underneath goes transparent while it has one, and is still what the
+ * pointer and the keyboard act on.
  */
-function keepingFocus<T>(fn: () => T): T {
-  const active = document.activeElement as (Element & { focus?: (options?: FocusOptions) => void }) | null;
-  try {
-    return fn();
-  } finally {
-    if (active && active !== document.activeElement && active.isConnected) {
-      active.focus?.({ preventScroll: true });
-    }
-  }
+function syncRaised() {
+  const live = new Set(simulation.nodes());
+  const originals = new Map<string, SVGGElement>();
+  nodeLayer.selectAll<SVGGElement, GraphNode>('g.node').each(function (d) {
+    if (live.has(d)) originals.set(d.id, this);
+  });
+  // later is higher: the hovered node on top
+  const ids = [...new Set([drawContext.focusId, selectedId, kbdFocusId, hoverId])].filter((id): id is string => id != null && originals.has(id));
+  raisedLayer
+    .selectAll<SVGGElement, GraphNode>('g.node')
+    .data(
+      ids.map((id) => d3.select<SVGGElement, GraphNode>(originals.get(id)!).datum()),
+      (d) => d.id,
+    )
+    .join((enter) =>
+      enter.append((d) => {
+        // the node as it looks this instant, so a size or colour tween under way carries on
+        const copy = originals.get(d.id)!.cloneNode(true) as SVGGElement;
+        for (const name of ['tabindex', 'role', 'aria-label', 'opacity']) copy.removeAttribute(name);
+        return copy;
+      }),
+    )
+    .attr('class', 'node')
+    .classed('focus', (d) => d.id === drawContext.focusId)
+    .classed('selected', (d) => d.id === selectedId)
+    .classed('kbd', (d) => d.id === kbdFocusId)
+    .attr('transform', (d) => `translate(${d.x},${d.y})`)
+    .call(drawNode, drawContext);
+  const raised = new Set(ids);
+  nodeLayer.selectAll<SVGGElement, GraphNode>('g.node').classed('has-copy', (d) => raised.has(d.id));
 }
 
-/** Bring matching nodes to the top of the paint order so their labels are never covered. */
-function raise(match: (d: GraphNode) => boolean) {
-  nodeLayer.selectAll<SVGGElement, GraphNode>('g.node').filter(match).raise();
+/** After anything that changes which nodes are raised: rebuild the copies, then class them like the rest. */
+function refreshRaised() {
+  syncRaised();
+  applyFilters();
+  applyHover();
+}
+
+function setKeyboardFocus(id: string | null) {
+  if (id === kbdFocusId) return;
+  kbdFocusId = id;
+  refreshRaised();
 }
 
 /** True when the legend has filtered this edge out: its own kind, or the kind of either end. */
@@ -454,7 +507,7 @@ function edgeFiltered(d: GraphEdge): boolean {
 
 function applyFilters() {
   const { nodeKinds } = currentFilters;
-  nodeLayer.selectAll<SVGGElement, GraphNode>('g.node').classed('dim', (d) => nodeKinds.has(d.kind));
+  allNodes().classed('dim', (d) => nodeKinds.has(d.kind));
   edgeLayer.selectAll<SVGLineElement, GraphEdge>('line').classed('dim', edgeFiltered);
 }
 
@@ -464,11 +517,11 @@ function applyFilters() {
  * are left out, and a pair with nothing else on it shows no tooltip at all.
  */
 function showEdgeTip(event: MouseEvent, pair: EdgePair) {
-  overPairId = pair.id;
+  overPair = { pair, at: event };
   if (dragging || tipDismissedId === pair.id) return;
-  // The pointer is crossing this edge on its way from another one to that one's tooltip:
-  // leave the tooltip it is heading for alone. If it stops here instead, the linger runs
-  // out and the next move over this edge shows this one.
+  // The pointer may be crossing this edge on its way from another one to that one's
+  // tooltip: leave the tooltip it is heading for alone. If it turns out to have stopped
+  // here, lingerOver() swaps to this edge when the linger runs out.
   if (tipPairId !== null && tipPairId !== pair.id && tipHideTimer !== null) return;
   cancelTipHide();
   if (tipPairId !== pair.id) {
@@ -488,14 +541,20 @@ function showEdgeTip(event: MouseEvent, pair: EdgePair) {
 }
 
 function leaveEdge(_event: MouseEvent, pair: EdgePair) {
-  if (overPairId === pair.id) overPairId = null;
+  if (overPair?.pair.id === pair.id) overPair = null;
   if (tipDismissedId === pair.id) tipDismissedId = null;
   scheduleTipHide();
 }
 
 function scheduleTipHide() {
   if (tipPairId === null || tipHideTimer !== null) return;
-  tipHideTimer = setTimeout(hideEdgeTip, TIP_LINGER_MS);
+  tipHideTimer = setTimeout(lingerOver, TIP_LINGER_MS);
+}
+
+/** The linger ran out. If the pointer has come to rest on another edge meanwhile, show that one. */
+function lingerOver() {
+  hideEdgeTip();
+  if (overPair) showEdgeTip(overPair.at, overPair.pair);
 }
 
 function cancelTipHide() {
@@ -525,12 +584,12 @@ function hideEdgeTip() {
   edgeLayer.selectAll('line.hovered').classed('hovered', false);
 }
 
-/** Re-join the store snapshot into the SVG and reheat the simulation. */
+/**
+ * Re-join the store snapshot into the SVG and reheat the simulation. The node elements are
+ * joined in the snapshot's order and never re-ordered afterwards, so the tab order is the
+ * order the nodes arrived in and a focused node keeps its keyboard focus across a render.
+ */
 export function render(snapshot: StoreSnapshot) {
-  keepingFocus(() => draw(snapshot));
-}
-
-function draw(snapshot: StoreSnapshot) {
   const { nodes, edges, focusId } = snapshot;
   const hasFocus = focusId != null;
   const maxHop = nodes.reduce((m, n) => (n.hop !== Infinity && n.hop !== undefined && n.hop > m ? n.hop : m), 1);
@@ -594,11 +653,11 @@ function draw(snapshot: StoreSnapshot) {
         g.on('mouseenter', (_event: Event, d) => {
           if (dragging) return; // the pointer crosses other nodes mid-drag
           hoverId = d.id;
-          applyHover();
+          refreshRaised();
         });
         g.on('mouseleave', () => {
           hoverId = null;
-          applyHover();
+          refreshRaised();
         });
         g.on('keydown', (event: KeyboardEvent, d) => {
           if (event.key === 'Enter' || event.key === ' ') {
@@ -620,8 +679,8 @@ function draw(snapshot: StoreSnapshot) {
     .attr('aria-label', (d) => `${KIND_NAMES[d.kind] ?? d.kind}: ${d.label}`)
     .call(drawNode, { focusId, maxHop, hasFocus });
 
-  // the focus and the selection sit on top so their labels are never covered
-  raise((d) => d.id === focusId || d.id === snapshot.selectedId);
+  selectedId = snapshot.selectedId;
+  drawContext = { focusId, maxHop, hasFocus };
 
   // Reheat only on structural change or a context flip — selection/theme re-renders
   // must leave positions alone or a double-click's first click scatters the
@@ -649,9 +708,10 @@ function draw(snapshot: StoreSnapshot) {
     fitPending = true;
   }
 
-  applyFilters();
-  if (hoverId && !nodes.some((n) => n.id === hoverId)) hoverId = null; // the hovered node left the canvas
-  applyHover();
+  // a hovered or keyboard-focused node that has left the canvas is neither any more
+  if (hoverId && !nodes.some((n) => n.id === hoverId)) hoverId = null;
+  if (kbdFocusId && !nodes.some((n) => n.id === kbdFocusId)) kbdFocusId = null;
+  refreshRaised(); // after the reheat, so a node placed just now has a position to copy
 }
 
 /**
