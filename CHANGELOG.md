@@ -11,6 +11,8 @@ GitHub release notes (scripts/extract-changelog.js).
 
 ## [Unreleased]
 
+## [1.0.0] - 2026-12-13
+
 ### Added
 
 - CI on pull requests and pushes to `main` (`.github/workflows/ci.yml`): build, tests and
