@@ -158,12 +158,15 @@ ported from [EntraPulse Polyarchy](https://github.com/darrenjrobinson/entrapulse
 - **Hover to read** — hovering a node dims everything outside its immediate neighbourhood.
   Hovering an edge names what joins the two nodes, by direction: `group → directoryObject ·
   members, owners, transitiveMembers` — the navigation-property names the lines themselves
-  don't show.
+  don't show. The tooltip stays up while the pointer is on it, and **Esc** closes it. The
+  same lines are listed in the detail panel for the selected node, so they don't depend on
+  a pointer.
 - **Fit and zoom** — *Fit* frames the whole graph. An expansion that pushes the graph out of
   view is re-framed once the layout settles; a graph that still fits keeps the zoom you chose.
   Zoomed far out, only the focus, the selection and the hovered node keep their labels.
-- **Keyboard** — nodes are tab stops: **Enter** or **Space** selects one, **F** makes it the
-  focus, and **R** redistributes while the graph (or a node in it) has keyboard focus.
+- **Keyboard** — nodes are tab stops, in the order they were loaded: **Enter** or **Space**
+  selects one, **F** makes it the focus, and **R** redistributes while the graph (or a node
+  in it) has keyboard focus.
 - **Color language** — entity types shade by distance from the focus (blue ramp); permissions and
   roles wear their relationship colour (green *touches* / amber *grants*), faded with distance.
   Red is reserved as a signal: a solid red ring marks privileged roles and admin-consent

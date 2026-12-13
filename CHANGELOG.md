@@ -23,15 +23,18 @@ GitHub release notes (scripts/extract-changelog.js).
   depends on.
 - Visualiser: hovering an edge names the relationships between its two nodes, by direction
   (`group → directoryObject · members, owners, transitiveMembers`). Navigation-property names
-  were on every edge and shown nowhere.
+  were on every edge and shown nowhere. The tooltip stays up while the pointer is on it, and
+  **Esc** closes it.
+- Visualiser: the detail panel lists the same relationships for the selected node, so they
+  can be read without a pointer.
 - Visualiser: hovering a node dims everything outside its immediate neighbourhood.
 - Visualiser: a *Fit* button frames the whole graph, and an expansion that pushes the graph
   out of view is re-framed once the layout settles. Zoomed far out, only the focus, the
   selection and the hovered node keep their labels.
 - Visualiser: a *Redistribute* button (or **R** with the graph focused) re-lays the graph out
   around the focus and releases every node pinned by dragging.
-- Visualiser: nodes are keyboard tab stops. **Enter** or **Space** selects, **F** makes the
-  node the focus.
+- Visualiser: nodes are keyboard tab stops, in the order they were loaded. **Enter** or
+  **Space** selects, **F** makes the node the focus.
 
 ### Changed
 
