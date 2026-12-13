@@ -13,6 +13,7 @@ import {
   pairEdges,
   pairLines,
   placeNewNodes,
+  radialSeed,
   ringRadiusOf,
   type Bounds,
   type EdgePair,
@@ -537,6 +538,33 @@ export function render(snapshot: StoreSnapshot) {
   applyFilters();
   if (hoverId && !nodes.some((n) => n.id === hoverId)) hoverId = null; // the hovered node left the canvas
   applyHover();
+}
+
+/**
+ * Redistribute: re-seed every node onto a radial tidy tree around the focus, then let the
+ * forces relax from that clean start. Once several expansions are loaded the layout
+ * tangles, and a plain reheat mostly reproduces the tangle. It is also the way to release
+ * nodes pinned by dragging. Returns the number of nodes placed (0 when there is no focus).
+ */
+export function redistribute(): number {
+  const nodes = simulation.nodes();
+  const links = (simulation.force('link') as d3.ForceLink<GraphNode, GraphEdge>).links();
+  const placed = lastFocusNode ? radialSeed(nodes, links, rings) : 0;
+  if (!placed) return 0;
+  // release every drag pin and relax from the clean start; the focus stays pinned as the
+  // ring centre, which radialSeed laid everything around
+  for (const n of nodes) {
+    n.vx = 0;
+    n.vy = 0;
+    if (n === lastFocusNode) continue;
+    n.fx = null;
+    n.fy = null;
+  }
+  fitPending = true;
+  fitAlways = true; // frame the re-laid graph once it settles
+  simulation.alpha(0.6).restart();
+  tick();
+  return placed;
 }
 
 /**

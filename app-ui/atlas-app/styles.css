@@ -208,6 +208,8 @@ button.ghost {
 }
 
 button.ghost:hover { background: #4f8ef71a; }
+button.ghost:disabled { opacity: 0.35; cursor: default; }
+button.ghost:disabled:hover { background: transparent; }
 
 /* ---------- Stage / canvas ---------- */
 
@@ -217,6 +219,8 @@ button.ghost:hover { background: #4f8ef71a; }
 #stage { position: relative; flex: 1; min-height: 160px; }
 
 #canvas { position: absolute; inset: 0; }
+#canvas:focus { outline: none; }
+#canvas:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 
 #canvas svg { display: block; width: 100%; height: 100%; cursor: grab; }
 #canvas svg:active { cursor: grabbing; }

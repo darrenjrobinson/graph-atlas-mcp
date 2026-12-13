@@ -3,6 +3,7 @@
 // (types are erased): Node loads this file directly in tests/viz-*.test.mjs, and it cannot
 // follow the bundler-style './x.js' specifiers the rest of the app uses.
 
+import { hierarchy, tree } from 'd3';
 import type { GraphEdge, GraphNode } from '../types.js';
 
 const idOf = (endpoint: string | GraphNode): string => (typeof endpoint === 'object' ? endpoint.id : endpoint);
@@ -152,4 +153,61 @@ export function pairLines(edges: GraphEdge[]): string[] {
   return [...lines.values()].map(
     ({ from, to, labels }) => `${from} → ${to} · ${[...labels].sort((x, y) => x.localeCompare(y)).join(', ')}`,
   );
+}
+
+/**
+ * The pure part of Redistribute: place every node on a radial tidy tree around the focus
+ * (hop 0), each hop on the ring the radial force will hold it to, with unreachable nodes on
+ * the outer ring. The tree only decides where round its ring a node sits: next to its
+ * siblings and outside its parent, which is what untangles the graph. Mutates x/y only.
+ * Returns the number of nodes placed, or 0 when there is no focus.
+ */
+export function radialSeed(nodes: GraphNode[], edges: GraphEdge[], rings: Rings): number {
+  const focus = nodes.find((n) => n.hop === 0);
+  if (!focus) return 0;
+
+  // 1. spanning tree from the store's BFS hops: a node's parent is the first neighbour one
+  //    hop nearer the focus; other edges stay as cross-links
+  const children = new Map<string, GraphNode[]>();
+  const inTree = new Set([focus.id]);
+  const adopt = (parent: GraphNode, child: GraphNode) => {
+    // Infinity + 1 === Infinity: without the reachable check two linked nodes left over
+    // from an earlier, disconnected exploration would adopt each other, land in neither
+    // the tree nor the outer ring, and never move
+    if (inTree.has(child.id) || !reachable(parent.hop) || child.hop !== parent.hop + 1) return;
+    inTree.add(child.id);
+    const list = children.get(parent.id);
+    if (list) list.push(child);
+    else children.set(parent.id, [child]);
+  };
+  for (const e of edges) {
+    if (typeof e.source !== 'object' || typeof e.target !== 'object') continue;
+    adopt(e.source, e.target);
+    adopt(e.target, e.source);
+  }
+  const root = hierarchy(focus, (n) => children.get(n.id));
+
+  // 2. radial tidy tree for the angles; the radius is the ring of the node's hop, which is
+  //    its depth in a tree built from hops
+  tree<GraphNode>()
+    .size([2 * Math.PI, 1])
+    .separation((a, b) => (a.parent === b.parent ? 1 : 2) / a.depth)(root);
+  const cx = Number.isFinite(focus.x) ? focus.x! : 0;
+  const cy = Number.isFinite(focus.y) ? focus.y! : 0;
+  root.each((h) => {
+    const angle = (h.x ?? 0) - Math.PI / 2;
+    const r = ringRadiusOf(rings, h.depth);
+    h.data.x = cx + Math.cos(angle) * r;
+    h.data.y = cy + Math.sin(angle) * r;
+  });
+
+  // 3. everything else, evenly spaced on the ring outside the tree
+  const loose = nodes.filter((n) => !inTree.has(n.id));
+  loose.forEach((n, i) => {
+    const angle = (i / loose.length) * 2 * Math.PI - Math.PI / 2;
+    n.x = cx + Math.cos(angle) * rings.outer;
+    n.y = cy + Math.sin(angle) * rings.outer;
+  });
+
+  return nodes.length;
 }

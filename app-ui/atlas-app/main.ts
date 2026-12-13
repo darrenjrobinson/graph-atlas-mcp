@@ -6,7 +6,7 @@
 import { App } from '@modelcontextprotocol/ext-apps';
 import * as bridge from './bridge.js';
 import * as store from './store/store.js';
-import { initCanvas, render, centerOn, fitToView } from './viz/canvas.js';
+import { initCanvas, render, centerOn, fitToView, redistribute } from './viz/canvas.js';
 import { renderLegend } from './viz/legend.js';
 import { initPanel, showPanel, hidePanel } from './ui/panel.js';
 import { initSearch } from './ui/search.js';
@@ -191,8 +191,16 @@ async function loadHistory(node: GraphNode) {
 
 // ---------- UI wiring ----------
 
+function redistributeNow() {
+  const n = redistribute();
+  // no centerOn here: the canvas frames the new layout itself once it settles
+  if (n) setStatus(`Redistributed ${n} nodes`);
+}
+
 function onStoreChange(snapshot: StoreSnapshot) {
   render(snapshot);
+  // the layout is rebuilt around the focus; the overview has none to build it around
+  ($('redistribute-btn') as HTMLButtonElement).disabled = !snapshot.nodes.some((n) => n.id === snapshot.focusId);
   $('stat-nodes').textContent = `${snapshot.nodes.length} nodes`;
   $('stat-edges').textContent = `${snapshot.edges.length} edges`;
 
@@ -240,6 +248,15 @@ function initUi() {
     onReset: resetCanvas,
   });
   $('fit-btn').addEventListener('click', () => fitToView());
+  $('redistribute-btn').addEventListener('click', redistributeNow);
+  // R redistributes only while the graph itself has keyboard focus (the canvas, or a node
+  // in it), never from the toolbar, panel or search: a stray "r" from speech input
+  // elsewhere must not re-lay out the graph (WCAG 2.1.4)
+  $('canvas').addEventListener('keydown', (e) => {
+    if ((e.key !== 'r' && e.key !== 'R') || e.ctrlKey || e.metaKey || e.altKey) return;
+    e.preventDefault();
+    redistributeNow();
+  });
   initSearch(loadAndFocus);
   initExpandToggle();
   initCreditLink();
