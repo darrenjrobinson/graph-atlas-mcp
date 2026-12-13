@@ -21,9 +21,25 @@ GitHub release notes (scripts/extract-changelog.js).
   choosing the newest calendar-tagged release over a newer semver one, `releaseBlockers()`
   refusing a gutted database, and the CSDL parser's output shape, which the nightly diff
   depends on.
+- Visualiser: hovering an edge names the relationships between its two nodes, by direction
+  (`group → directoryObject · members, owners, transitiveMembers`). Navigation-property names
+  were on every edge and shown nowhere.
+- Visualiser: hovering a node dims everything outside its immediate neighbourhood.
+- Visualiser: a *Fit* button frames the whole graph, and an expansion that pushes the graph
+  out of view is re-framed once the layout settles. Zoomed far out, only the focus, the
+  selection and the hovered node keep their labels.
+- Visualiser: a *Redistribute* button (or **R** with the graph focused) re-lays the graph out
+  around the focus and releases every node pinned by dragging.
+- Visualiser: nodes are keyboard tab stops. **Enter** or **Space** selects, **F** makes the
+  node the focus.
 
 ### Changed
 
+- Visualiser: with a focus set, each hop from it sits on its own ring round it, where before
+  the layout was a single force-directed cluster. A focus change re-rings the graph in place
+  around the new focus; the no-focus overview is laid out as before.
+- Visualiser: nodes and edges fade in and out, and a node's size and colour tween on a focus
+  change, where they used to snap.
 - Lockfile refreshed within the existing ranges: MCP SDK 2.5.0 (`@modelcontextprotocol/server`,
   `/client`, `/core`), `@modelcontextprotocol/ext-apps` 2.0.4, and dev-only d3 7.9.2,
   fast-xml-parser 5.12.1 and `@types/node` 26.6.12. The published ranges are unchanged, so an
@@ -43,7 +59,8 @@ GitHub release notes (scripts/extract-changelog.js).
   session cache, so the next visit to that node costs no tool call, but is not drawn. A
   change-history request caught the same way no longer reopens the panel.
 - The toolbar running off the edge of a narrow frame. The search box was a fixed 260px; it
-  now gives way down to 140px once the toolbar has wrapped.
+  now gives way down to 140px, and the controls beside it wrap onto a second row when even
+  that is too wide.
 - The search results opening partly outside a narrow frame, with the start of every name
   cut off. The results list is wider than the search box and hung off its right edge, so
   once the box had shrunk and moved left, the list's left edge was outside the frame. It

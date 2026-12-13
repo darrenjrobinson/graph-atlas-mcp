@@ -147,8 +147,23 @@ ported from [EntraPulse Polyarchy](https://github.com/darrenjrobinson/entrapulse
 - **Detail panel** — per-kind fields (properties/navigations/changes for entities, split
   app/delegated consent + description for permissions, blast radius/published actions/template id
   for roles), plus an in-panel change-history timeline (backed by `get_node_timeline`).
+- **Hop rings** — the focus sits at the centre and every hop from it gets its own ring, so
+  distance from the focus is a position as well as a colour. Flipping focus re-rings the graph
+  in place around the new one; nodes fade in and out and tween their size and colour instead of
+  snapping. The no-focus overview has no hops to ring and stays a plain force layout.
 - **Rearrangeable layout** — drag a node and it stays pinned where you drop it, so you can pull
   clusters apart to read dense neighborhoods; new expansions bloom out of the node they came from.
+  *Redistribute* re-lays the whole graph out around the focus and releases every pinned node —
+  the way out of a tangle after several expansions.
+- **Hover to read** — hovering a node dims everything outside its immediate neighbourhood.
+  Hovering an edge names what joins the two nodes, by direction: `group → directoryObject ·
+  members, owners, transitiveMembers` — the navigation-property names the lines themselves
+  don't show.
+- **Fit and zoom** — *Fit* frames the whole graph. An expansion that pushes the graph out of
+  view is re-framed once the layout settles; a graph that still fits keeps the zoom you chose.
+  Zoomed far out, only the focus, the selection and the hovered node keep their labels.
+- **Keyboard** — nodes are tab stops: **Enter** or **Space** selects one, **F** makes it the
+  focus, and **R** redistributes while the graph (or a node in it) has keyboard focus.
 - **Color language** — entity types shade by distance from the focus (blue ramp); permissions and
   roles wear their relationship colour (green *touches* / amber *grants*), faded with distance.
   Red is reserved as a signal: a solid red ring marks privileged roles and admin-consent
