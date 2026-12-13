@@ -91,3 +91,21 @@ export function ringRadiusOf(rings: Rings, hop: number | undefined): number {
   if (!reachable(hop)) return rings.outer;
   return rings.radii.get(hop) ?? hop * RING_BASE;
 }
+
+/** A box in graph space. */
+export interface Bounds {
+  x0: number;
+  y0: number;
+  x1: number;
+  y1: number;
+}
+
+/**
+ * True when any part of a graph-space box lies outside the viewport once projected through
+ * the zoom transform. Size alone is not enough to decide whether to re-fit: a graph small
+ * enough to fit can still be pushed partly off screen by an expansion that grows it on one
+ * side.
+ */
+export function outsideView(b: Bounds, { k, x, y }: { k: number; x: number; y: number }, width: number, height: number): boolean {
+  return b.x0 * k + x < 0 || b.y0 * k + y < 0 || b.x1 * k + x > width || b.y1 * k + y > height;
+}

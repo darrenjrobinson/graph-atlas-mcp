@@ -6,7 +6,7 @@
 import { App } from '@modelcontextprotocol/ext-apps';
 import * as bridge from './bridge.js';
 import * as store from './store/store.js';
-import { initCanvas, render, centerOn } from './viz/canvas.js';
+import { initCanvas, render, centerOn, fitToView } from './viz/canvas.js';
 import { renderLegend } from './viz/legend.js';
 import { initPanel, showPanel, hidePanel } from './ui/panel.js';
 import { initSearch } from './ui/search.js';
@@ -239,6 +239,7 @@ function initUi() {
     onSinceChange: () => setStatus('Change window updated — applies to new fetches'),
     onReset: resetCanvas,
   });
+  $('fit-btn').addEventListener('click', () => fitToView());
   initSearch(loadAndFocus);
   initExpandToggle();
   initCreditLink();

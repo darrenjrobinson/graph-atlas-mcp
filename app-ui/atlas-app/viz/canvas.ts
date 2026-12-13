@@ -7,7 +7,7 @@
 import * as d3 from 'd3';
 import { edgeColor } from './colors.js';
 import { installDefs, drawNode, radiusOf } from './nodes.js';
-import { computeRings, placeNewNodes, ringRadiusOf, type Rings } from './layout.js';
+import { computeRings, outsideView, placeNewNodes, ringRadiusOf, type Bounds, type Rings } from './layout.js';
 import type { EdgeKind, GraphEdge, GraphNode, NodeKind, StoreSnapshot } from '../types.js';
 
 const LINK_DISTANCE: Record<EdgeKind, number> = {
@@ -67,6 +67,14 @@ let dragging = false;
 const DBLCLICK_MS = 450;
 const FADE_IN_MS = 300;
 const FADE_OUT_MS = 200;
+const LABEL_MIN_SCALE = 0.6; // below this zoom only the focus and selection keep labels
+const FIT_PADDING = 40;
+const FIT_MAX_SCALE = 1.5; // a tiny graph is not blown up past this
+let fitPending = false; // a structural change happened; check the fit once the layout settles
+let fitAlways = false; // frame the settled layout even if it already fits
+// How the view was last framed, so a container reshape repeats the right one: re-centre
+// the focus at the current zoom, or re-fit the whole graph.
+let lastFraming: 'center' | 'fit' = 'center';
 let currentFilters: { edgeKinds: Set<EdgeKind>; nodeKinds: Set<NodeKind> } = {
   edgeKinds: new Set(),
   nodeKinds: new Set(),
@@ -89,6 +97,7 @@ export function initCanvas(container: HTMLElement, callbacks: CanvasCallbacks = 
     .on('zoom', (event) => {
       if (event.sourceEvent) userAdjusted = true; // real gesture, not our own transition
       viewport.attr('transform', event.transform);
+      viewport.classed('zoomed-out', event.transform.k < LABEL_MIN_SCALE);
     });
 
   svg.call(zoomBehavior).on('dblclick.zoom', null);
@@ -112,7 +121,16 @@ export function initCanvas(container: HTMLElement, callbacks: CanvasCallbacks = 
     .force('y', d3.forceY<GraphNode>().strength(DRIFT_STRENGTH))
     // off until there is a focus to ring around; see setRingsActive
     .force('radial', d3.forceRadial<GraphNode>((d) => ringRadiusOf(rings, d.hop), 0, 0).strength(0))
-    .on('tick', tick);
+    .on('tick', tick)
+    .on('end', () => {
+      // Auto-fit after an expansion only when the graph no longer fits; a small graph
+      // keeps the zoom the user (or the opening glide) chose.
+      if (!fitPending) return;
+      fitPending = false;
+      const always = fitAlways;
+      fitAlways = false;
+      if (always || overflows()) fitToView();
+    });
 
   // d3's timer runs on requestAnimationFrame, which browsers freeze for hidden
   // iframes — a graph seeded while the host has the widget hidden (e.g. MCP Jam's
@@ -151,6 +169,52 @@ export function initCanvas(container: HTMLElement, callbacks: CanvasCallbacks = 
       });
     }).observe(container);
   }
+}
+
+/** Bounding box of the positioned nodes, padded for radius and label; null when empty. */
+function graphBounds(): Bounds | null {
+  const placed = simulation.nodes().filter((n) => Number.isFinite(n.x) && Number.isFinite(n.y));
+  if (!placed.length) return null;
+  const [x0, x1] = d3.extent(placed, (n) => n.x!) as [number, number];
+  const [y0, y1] = d3.extent(placed, (n) => n.y!) as [number, number];
+  const pad = 30;
+  return { x0: x0 - pad, x1: x1 + pad, y0: y0 - pad, y1: y1 + pad };
+}
+
+/** True when any part of the graph lies outside the viewport at the current pan and zoom. */
+function overflows(): boolean {
+  const b = graphBounds();
+  if (!b) return false;
+  const { width, height } = (svg.node() as SVGSVGElement).getBoundingClientRect();
+  if (width < 10 || height < 10) return false; // hidden: the observers frame it once it has a size
+  return outsideView(b, d3.zoomTransform(svg.node() as SVGSVGElement), width, height);
+}
+
+/**
+ * Pan and zoom so every node is in view, never magnifying past FIT_MAX_SCALE. A graph too
+ * big for the default zoom floor lowers the floor to the scale it needs, so Fit never
+ * leaves nodes clipped.
+ */
+export function fitToView(duration = 600) {
+  const b = graphBounds();
+  if (!b) return;
+  const { width, height } = (svg.node() as SVGSVGElement).getBoundingClientRect();
+  if (width < 10 || height < 10) return;
+  const [kMin, kMax] = zoomBehavior.scaleExtent();
+  const k = Math.min(
+    FIT_MAX_SCALE,
+    kMax,
+    (width - 2 * FIT_PADDING) / (b.x1 - b.x0),
+    (height - 2 * FIT_PADDING) / (b.y1 - b.y0),
+  );
+  if (k < kMin) zoomBehavior.scaleExtent([k, kMax]);
+  userAdjusted = false;
+  lastFitSize = { w: width, h: height };
+  lastFraming = 'fit';
+  const cx = (b.x0 + b.x1) / 2;
+  const cy = (b.y0 + b.y1) / 2;
+  const t = d3.zoomIdentity.translate(width / 2 - cx * k, height / 2 - cy * k).scale(k);
+  svg.transition().duration(duration).call(zoomBehavior.transform, t);
 }
 
 const radialForce = () => simulation.force<d3.ForceRadial<GraphNode>>('radial')!;
@@ -385,6 +449,7 @@ export function render(snapshot: StoreSnapshot) {
     radialForce().radius((d) => ringRadiusOf(rings, d.hop)); // re-read every node's fresh hop
     simulation.alpha(0.5).restart();
     tick(); // position everything immediately — never render a frame without transforms
+    fitPending = true;
   }
 
   applyFilters();
@@ -406,6 +471,7 @@ export function centerOn(nodeId: string, snapshot: StoreSnapshot) {
   if (width < 10 || height < 10) return;
   userAdjusted = false;
   lastFitSize = { w: width, h: height };
+  lastFraming = 'center';
   const t = d3.zoomIdentity.translate(width / 2 - node.x, height / 2 - (node.y ?? 0));
   svg.transition().duration(600).call(zoomBehavior.transform, t);
 }
@@ -413,6 +479,10 @@ export function centerOn(nodeId: string, snapshot: StoreSnapshot) {
 /** Re-center the last center target at the current zoom scale — used when the
  *  container changes shape, so unlike centerOn it must not reset the zoom. */
 function refit() {
+  if (lastFraming === 'fit') {
+    fitToView(200); // the whole graph was in view; keep it so in the new shape
+    return;
+  }
   if (!lastCenterId) return;
   const { width, height } = (svg.node() as SVGSVGElement).getBoundingClientRect();
   if (width < 10 || height < 10) return;

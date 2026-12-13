@@ -230,6 +230,9 @@ button.ghost:hover { background: #4f8ef71a; }
   user-select: none;
 }
 .node.focus text, .node.selected text { fill: var(--text); font-weight: 600; }
+/* semantic zoom: far out, labels would be a smear — keep the focus, the selection and
+   whatever the pointer is on */
+.zoomed-out .node:not(.focus):not(.selected):not(.hover) .node-label { display: none; }
 
 .edge { stroke-opacity: 0.55; }
 /* .dim is the legend's filter, .dim-hover the hover spotlight; separate classes so they compose */
