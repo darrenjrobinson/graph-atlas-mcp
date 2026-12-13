@@ -35,6 +35,10 @@ GitHub release notes (scripts/extract-changelog.js).
   around the focus and releases every node pinned by dragging.
 - Visualiser: nodes are keyboard tab stops, in the order they were loaded. **Enter** or
   **Space** selects, **F** makes the node the focus.
+- Visualiser: an *Export* button saves the whole graph as a PNG and as JSON (view, endpoint,
+  change window, focus, nodes and edges) in one download named after the focus, such as
+  `graph-atlas-group-2026-12-13.png`. It appears only in hosts that advertise the
+  `downloadFile` capability.
 
 ### Changed
 

@@ -164,6 +164,10 @@ ported from [EntraPulse Polyarchy](https://github.com/darrenjrobinson/entrapulse
 - **Fit and zoom** — *Fit* frames the whole graph. An expansion that pushes the graph out of
   view is re-framed once the layout settles; a graph that still fits keeps the zoom you chose.
   Zoomed far out, only the focus, the selection and the hovered node keep their labels.
+- **Export** — in hosts that can save files, *Export* downloads the whole graph (not only the
+  part in view) as a PNG, with the same graph as JSON beside it: the view, endpoint and change
+  window, the focus, and every node and edge on the canvas. Hosts without that capability
+  don't show the button.
 - **Keyboard** — nodes are tab stops, in the order they were loaded: **Enter** or **Space**
   selects one, **F** makes it the focus, and **R** redistributes while the graph (or a node
   in it) has keyboard focus.

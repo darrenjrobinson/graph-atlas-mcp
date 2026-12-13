@@ -6,8 +6,9 @@
 import { App } from '@modelcontextprotocol/ext-apps';
 import * as bridge from './bridge.js';
 import * as store from './store/store.js';
-import { initCanvas, render, centerOn, fitToView, redistribute } from './viz/canvas.js';
+import { initCanvas, render, centerOn, fitToView, redistribute, getExportFrame } from './viz/canvas.js';
 import { pairLines } from './viz/layout.js';
+import { buildExportJson, exportBaseName, exportPng } from './export.js';
 import { renderLegend } from './viz/legend.js';
 import { initPanel, showPanel, hidePanel } from './ui/panel.js';
 import { initSearch } from './ui/search.js';
@@ -176,6 +177,64 @@ function resetCanvas() {
   tellModel();
 }
 
+// ---------- export ----------
+
+/** Hosts that can save files get an Export button; others never see it. */
+function syncExportButton() {
+  try {
+    $('export-btn').hidden = !app.getHostCapabilities?.()?.downloadFile;
+  } catch {
+    $('export-btn').hidden = true;
+  }
+}
+
+// An export is under way: from the click until the host has answered the download request.
+let exporting = false;
+
+/** Export needs something to export, and only one runs at a time. */
+function syncExportDisabled(nodeCount = store.snapshot().nodes.length) {
+  ($('export-btn') as HTMLButtonElement).disabled = exporting || nodeCount === 0;
+}
+
+/** One host download: the graph as a PNG and as JSON, named after the focus. */
+async function exportGraph() {
+  if (exporting) return;
+  const frame = getExportFrame();
+  if (!frame) return;
+  exporting = true;
+  syncExportDisabled();
+  setStatus('Preparing export…');
+  try {
+    // Everything the two files say is taken here, before the first await. The snapshot
+    // holds the live node objects, so a focus or toolbar change while the image renders
+    // would otherwise put new hops and a new change window beside the old picture.
+    // exportPng copies the drawing before it first waits, so the image is of this moment too.
+    const snap = store.snapshot();
+    const focus = snap.nodes.find((n) => n.id === snap.focusId);
+    const name = exportBaseName(focus?.label);
+    const json = JSON.stringify(
+      buildExportJson({ snapshot: snap, view: getView(), endpoint: getEndpoint(), changesSince: getSince(), version: __ATLAS_VERSION__ }),
+      null,
+      2,
+    );
+    const background = getComputedStyle(document.documentElement).getPropertyValue('--bg').trim() || '#0e1117';
+    const png = await exportPng(frame, { background });
+    const { isError } = await app.downloadFile({
+      contents: [
+        { type: 'resource', resource: { uri: `file:///${name}.png`, mimeType: 'image/png', blob: png } },
+        { type: 'resource', resource: { uri: `file:///${name}.json`, mimeType: 'application/json', text: json } },
+      ],
+    });
+    setStatus(isError ? 'Export cancelled' : `Exported ${name}.png and .json`);
+  } catch (err) {
+    console.error(err);
+    setStatus(`Export failed: ${err instanceof Error ? err.message : String(err)}`, true);
+  } finally {
+    exporting = false;
+    syncExportDisabled();
+  }
+}
+
 async function loadHistory(node: GraphNode) {
   setStatus(`Loading ${node.label} history…`);
   const generation = canvasGeneration;
@@ -222,6 +281,7 @@ function onStoreChange(snapshot: StoreSnapshot) {
   render(snapshot);
   // the layout is rebuilt around the focus; the overview has none to build it around
   ($('redistribute-btn') as HTMLButtonElement).disabled = !snapshot.nodes.some((n) => n.id === snapshot.focusId);
+  syncExportDisabled(snapshot.nodes.length);
   $('stat-nodes').textContent = `${snapshot.nodes.length} nodes`;
   $('stat-edges').textContent = `${snapshot.edges.length} edges`;
 
@@ -268,6 +328,7 @@ function initUi() {
   });
   $('fit-btn').addEventListener('click', () => fitToView());
   $('redistribute-btn').addEventListener('click', redistributeNow);
+  $('export-btn').addEventListener('click', exportGraph);
   // R redistributes only while the graph itself has keyboard focus (the canvas, or a node
   // in it), never from the toolbar, panel or search: a stray "r" from speech input
   // elsewhere must not re-lay out the graph (WCAG 2.1.4)
@@ -497,6 +558,7 @@ app
       /* host context optional */
     }
     syncExpandButton();
+    syncExportButton();
   })
   .catch((err) => {
     console.error(err);
