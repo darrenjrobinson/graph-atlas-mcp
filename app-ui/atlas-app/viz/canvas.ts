@@ -7,6 +7,7 @@
 import * as d3 from 'd3';
 import { edgeColor } from './colors.js';
 import { installDefs, drawNode, radiusOf } from './nodes.js';
+import { placeNewNodes } from './layout.js';
 import type { EdgeKind, GraphEdge, GraphNode, NodeKind, StoreSnapshot } from '../types.js';
 
 const LINK_DISTANCE: Record<EdgeKind, number> = {
@@ -117,37 +118,6 @@ export function initCanvas(container: HTMLElement, callbacks: CanvasCallbacks = 
         }
       });
     }).observe(container);
-  }
-}
-
-/**
- * Give never-positioned nodes a starting spot next to a positioned neighbor
- * (or the focus), instead of d3's default spiral around the global origin —
- * expansions bloom out of the node they came from, and a node can never
- * render without coordinates even if the simulation is frozen.
- */
-function placeNewNodes(nodes: GraphNode[], edges: GraphEdge[], focusId: string | null) {
-  const positioned = new Map<string, GraphNode>();
-  for (const n of nodes) {
-    if (Number.isFinite(n.x) && Number.isFinite(n.y)) positioned.set(n.id, n);
-  }
-  const idOf = (e: string | GraphNode) => (typeof e === 'object' ? e.id : e);
-  const focus = focusId ? positioned.get(focusId) : undefined;
-  for (const n of nodes) {
-    if (positioned.has(n.id)) continue;
-    let anchor = focus;
-    for (const e of edges) {
-      const src = idOf(e.source);
-      const tgt = idOf(e.target);
-      if (src === n.id && positioned.has(tgt)) anchor = positioned.get(tgt);
-      else if (tgt === n.id && positioned.has(src)) anchor = positioned.get(src);
-      if (anchor && anchor !== focus) break;
-    }
-    const angle = Math.random() * 2 * Math.PI;
-    const radius = 40 + Math.random() * 50;
-    n.x = (anchor?.x ?? 0) + Math.cos(angle) * radius;
-    n.y = (anchor?.y ?? 0) + Math.sin(angle) * radius;
-    positioned.set(n.id, n);
   }
 }
 
