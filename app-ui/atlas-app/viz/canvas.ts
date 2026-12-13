@@ -7,7 +7,7 @@
 import * as d3 from 'd3';
 import { edgeColor } from './colors.js';
 import { installDefs, drawNode, radiusOf } from './nodes.js';
-import { placeNewNodes } from './layout.js';
+import { computeRings, placeNewNodes, ringRadiusOf, type Rings } from './layout.js';
 import type { EdgeKind, GraphEdge, GraphNode, NodeKind, StoreSnapshot } from '../types.js';
 
 const LINK_DISTANCE: Record<EdgeKind, number> = {
@@ -16,6 +16,22 @@ const LINK_DISTANCE: Record<EdgeKind, number> = {
   grants: 110,
   touches: 100,
 };
+
+// Hop rings: with a focus, it is pinned at the ring centre and every hop sits on its own
+// ring, so distance from the focus is a position and not only a colour. Without one (the
+// overview seed, or after Reset) there are no hops to ring, and the graph is held together
+// by a weak pull to the origin instead.
+const RING_STRENGTH = 0.8;
+const DRIFT_STRENGTH = 0.03;
+const COLLIDE_PAD = 14; // room the collide force keeps round every node
+// Schema graphs are dense with links between nodes on the same ring (entity types that
+// navigate to each other). At full strength those drag their ends together into clumps and
+// off the ring; kept this weak they only nudge related nodes into neighbouring positions.
+const SAME_RING_LINK_STRENGTH = 0.03;
+// A node reached from several nodes on the ring inside it is pulled toward all of them, and
+// so inward. Capped, the links still choose where round the ring it sits; the radial force
+// alone decides how far out.
+const CROSS_RING_LINK_STRENGTH = 0.3;
 
 interface CanvasCallbacks {
   onNodeClick?: (node: GraphNode) => void;
@@ -32,6 +48,12 @@ let zoomBehavior: d3.ZoomBehavior<SVGSVGElement, unknown>;
 let handlers: CanvasCallbacks = {};
 let lastNodeCount = 0;
 let lastEdgeCount = 0;
+let lastFocusId: string | null = null;
+let lastFocusNode: GraphNode | null = null; // kept by reference: the store caches node objects across resets
+let ringCenter = { x: 0, y: 0 };
+let rings: Rings = { radii: new Map(), outer: 0 }; // recomputed on every reheat
+let ringsOn = false;
+let degree = new Map<string, number>(); // links per node, for the link force's default strength
 let lastClick: { id: string | null; t: number } = { id: null, t: 0 };
 let lastCenterId: string | null = null; // last programmatic center target
 let lastFitSize = { w: 0, h: 0 }; // rect size at the last successful fit
@@ -74,12 +96,15 @@ export function initCanvas(container: HTMLElement, callbacks: CanvasCallbacks = 
       d3
         .forceLink<GraphNode, GraphEdge>()
         .id((d) => d.id)
-        .distance((l) => LINK_DISTANCE[l.kind] ?? 100),
+        .distance(linkDistance)
+        .strength(linkStrength),
     )
     .force('charge', d3.forceManyBody().strength(-300))
-    .force('collide', d3.forceCollide<GraphNode>().radius((d) => radiusOf(d, false) + 14))
-    .force('x', d3.forceX().strength(0.03))
-    .force('y', d3.forceY().strength(0.03))
+    .force('collide', d3.forceCollide<GraphNode>().radius((d) => radiusOf(d, false) + COLLIDE_PAD))
+    .force('x', d3.forceX<GraphNode>().strength(DRIFT_STRENGTH))
+    .force('y', d3.forceY<GraphNode>().strength(DRIFT_STRENGTH))
+    // off until there is a focus to ring around; see setRingsActive
+    .force('radial', d3.forceRadial<GraphNode>((d) => ringRadiusOf(rings, d.hop), 0, 0).strength(0))
     .on('tick', tick);
 
   // d3's timer runs on requestAnimationFrame, which browsers freeze for hidden
@@ -121,6 +146,65 @@ export function initCanvas(container: HTMLElement, callbacks: CanvasCallbacks = 
   }
 }
 
+const radialForce = () => simulation.force<d3.ForceRadial<GraphNode>>('radial')!;
+
+// The link force calls these once its links are resolved to node objects. With rings on,
+// the links are made to agree with them, or the two forces fight and neither wins: a link
+// across rings is as long as the gap between its rings, which also swings a node round to
+// sit outside the one it hangs off.
+const ringOf = (end: string | GraphNode) => ringRadiusOf(rings, typeof end === 'object' ? end.hop : undefined);
+
+function linkDistance(l: GraphEdge): number {
+  const gap = ringsOn ? Math.abs(ringOf(l.source) - ringOf(l.target)) : 0;
+  return gap || (LINK_DISTANCE[l.kind] ?? 100);
+}
+
+function linkStrength(l: GraphEdge): number {
+  const id = (end: string | GraphNode) => (typeof end === 'object' ? end.id : end);
+  // d3's own default: a link to a busy node pulls less
+  const natural = 1 / Math.min(degree.get(id(l.source)) ?? 1, degree.get(id(l.target)) ?? 1);
+  if (!ringsOn) return natural;
+  return Math.min(natural, ringOf(l.source) === ringOf(l.target) ? SAME_RING_LINK_STRENGTH : CROSS_RING_LINK_STRENGTH);
+}
+
+function moveRingCenter(x: number, y: number) {
+  ringCenter = { x, y };
+  radialForce().x(x).y(y);
+}
+
+/** Rings when there is a focus to ring around, the weak pull to the origin when there isn't. */
+function setRingsActive(on: boolean) {
+  ringsOn = on;
+  radialForce().strength(on ? RING_STRENGTH : 0);
+  simulation.force<d3.ForceX<GraphNode>>('x')!.strength(on ? 0 : DRIFT_STRENGTH);
+  simulation.force<d3.ForceY<GraphNode>>('y')!.strength(on ? 0 : DRIFT_STRENGTH);
+}
+
+/**
+ * The focus is the ring centre. Rather than teleporting a new focus to the origin, the
+ * rings move to wherever that node already sits, so a context flip re-rings the graph in
+ * place and the centerOn glide lands on it. The outgoing focus is released; the incoming
+ * one is pinned for as long as it is the focus.
+ */
+function retarget(nodes: GraphNode[], focusId: string | null) {
+  if (lastFocusNode) {
+    lastFocusNode.fx = null;
+    lastFocusNode.fy = null;
+  }
+  lastFocusId = focusId;
+  lastFocusNode = (focusId && nodes.find((n) => n.id === focusId)) || null;
+  setRingsActive(lastFocusNode !== null);
+  if (!lastFocusNode) return;
+  if (Number.isFinite(lastFocusNode.x) && Number.isFinite(lastFocusNode.y)) {
+    moveRingCenter(lastFocusNode.x!, lastFocusNode.y!);
+  } else {
+    lastFocusNode.x = ringCenter.x; // a freshly loaded focus starts at the centre
+    lastFocusNode.y = ringCenter.y;
+  }
+  lastFocusNode.fx = ringCenter.x;
+  lastFocusNode.fy = ringCenter.y;
+}
+
 function tick() {
   edgeLayer
     .selectAll<SVGLineElement, GraphEdge>('line')
@@ -150,9 +234,11 @@ function dragBehavior() {
       }
       d.fx = event.x;
       d.fy = event.y;
+      if (d === lastFocusNode) moveRingCenter(event.x, event.y); // the rings follow the focus
     })
     .on('end', (event, d) => {
       if (heated && !event.active) simulation.alphaTarget(0);
+      if (d === lastFocusNode) return; // the focus stays pinned as the ring centre
       // A real drag pins the node where it was dropped — the point of dragging is
       // to rearrange the layout, and releasing it back to the simulation would
       // just spring it home. A plain press (no movement) releases as before.
@@ -222,16 +308,27 @@ export function render(snapshot: StoreSnapshot) {
     .classed('selected', (d) => d.id === snapshot.selectedId)
     .call(drawNode, { focusId, maxHop, hasFocus });
 
-  // Reheat only on structural change — selection/focus/theme re-renders
+  // Reheat only on structural change or a context flip — selection/theme re-renders
   // must leave positions alone or a double-click's first click scatters the
-  // graph before the second click lands. Counts suffice: nodes/edges are only
+  // graph before the second click lands (the first click only selects; the focus
+  // moves on the second). Counts suffice for structure: nodes/edges are only
   // ever added (or wiped by reset), never swapped one-for-one.
-  if (nodes.length !== lastNodeCount || edges.length !== lastEdgeCount) {
+  const structural = nodes.length !== lastNodeCount || edges.length !== lastEdgeCount;
+  if (structural || focusId !== lastFocusId) {
     lastNodeCount = nodes.length;
     lastEdgeCount = edges.length;
+    if (focusId !== lastFocusId) retarget(nodes, focusId);
     placeNewNodes(nodes, edges, focusId);
+    // sized from what the collide force keeps clear, so a full ring isn't squeezed into two
+    rings = computeRings(nodes, radiusOf, 2 * COLLIDE_PAD);
+    const idOf = (end: string | GraphNode) => (typeof end === 'object' ? end.id : end);
+    degree = new Map();
+    for (const e of edges) {
+      for (const id of [idOf(e.source), idOf(e.target)]) degree.set(id, (degree.get(id) ?? 0) + 1);
+    }
     simulation.nodes(nodes);
     (simulation.force('link') as d3.ForceLink<GraphNode, GraphEdge>).links(edges);
+    radialForce().radius((d) => ringRadiusOf(rings, d.hop)); // re-read every node's fresh hop
     simulation.alpha(0.5).restart();
     tick(); // position everything immediately — never render a frame without transforms
   }

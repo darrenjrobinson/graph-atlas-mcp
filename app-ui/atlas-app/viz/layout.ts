@@ -50,3 +50,44 @@ export function placeNewNodes(nodes: GraphNode[], edges: GraphEdge[], focusId: s
     positioned.set(n.id, n);
   }
 }
+
+/** How a node's drawn radius is looked up; passed in so this module needs nothing from nodes.ts. */
+export type RadiusOf = (node: GraphNode, isFocus: boolean) => number;
+
+export const RING_BASE = 120; // ring spacing when a ring isn't crowded
+export const RING_GAP = 10; // default breathing room between neighbours sharing a ring
+
+/** One radius per hop, and where nodes the focus can't reach sit. */
+export interface Rings {
+  radii: Map<number, number>;
+  outer: number;
+}
+
+const reachable = (hop: number | undefined): hop is number => hop != null && Number.isFinite(hop);
+
+/**
+ * Size each hop's ring so its population fits around the circumference — a big fan-out
+ * grows its ring instead of overlapping — and keep rings monotonic so a crowded inner ring
+ * never swallows the next one. `gap` is the room each node needs beyond its own diameter.
+ */
+export function computeRings(nodes: GraphNode[], radiusOf: RadiusOf, gap = RING_GAP): Rings {
+  const span = new Map<number, number>(); // hop -> summed node diameters + gaps
+  for (const n of nodes) {
+    if (!reachable(n.hop)) continue;
+    span.set(n.hop, (span.get(n.hop) ?? 0) + 2 * radiusOf(n, n.hop === 0) + gap);
+  }
+  const radii = new Map<number, number>();
+  let prev = 0;
+  for (const hop of [...span.keys()].sort((a, b) => a - b)) {
+    const r = hop === 0 ? 0 : Math.max(hop * RING_BASE, span.get(hop)! / (2 * Math.PI), prev + RING_BASE * 0.6);
+    radii.set(hop, r);
+    prev = r;
+  }
+  return { radii, outer: prev + RING_BASE };
+}
+
+/** The ring a node belongs on; unreachable nodes sit outside them all. */
+export function ringRadiusOf(rings: Rings, hop: number | undefined): number {
+  if (!reachable(hop)) return rings.outer;
+  return rings.radii.get(hop) ?? hop * RING_BASE;
+}
