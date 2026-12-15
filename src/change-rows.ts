@@ -43,13 +43,16 @@ const SUMMARY_KEYS = [
 const VALUE_CLIP_CHARS = 300;
 const DESCRIPTION_CLIP_CHARS = 600;
 const CLIPPED: Record<string, number> = { old_value: VALUE_CLIP_CHARS, new_value: VALUE_CLIP_CHARS, description: DESCRIPTION_CLIP_CHARS };
+// "Whole" still has an end: ten times anything stored today, and short enough that the one
+// record get_change_detail is about cannot by itself pass the response ceiling.
+const FULL_CLIP_CHARS = 8_000;
 
 export type ChangeSummary = Record<string, unknown>;
 
 /**
  * One change as a list row: null fields dropped (most rows leave half their columns null),
- * long text clipped with a `<field>_truncated` flag. `full` keeps text whole — for the one
- * record get_change_detail is about.
+ * long text clipped with a `<field>_truncated` flag. `full` is for the one record
+ * get_change_detail is about: its text is kept whole, up to FULL_CLIP_CHARS.
  */
 export function toSummary(row: Record<string, unknown>, opts: { full?: boolean } = {}): ChangeSummary {
   const out: ChangeSummary = {};
@@ -57,7 +60,7 @@ export function toSummary(row: Record<string, unknown>, opts: { full?: boolean }
     const value = row[key];
     if (value === null || value === undefined) continue;
     if (key === 'raw_diff_chars' && value === 0) continue;
-    const clip = opts.full ? undefined : CLIPPED[key];
+    const clip = CLIPPED[key] === undefined ? undefined : opts.full ? FULL_CLIP_CHARS : CLIPPED[key];
     if (clip !== undefined && typeof value === 'string' && value.length > clip) {
       out[key] = `${value.slice(0, clip)}…`;
       out[`${key}_truncated`] = true;
@@ -147,6 +150,12 @@ export interface ElementDiff {
 // The largest element-level diff in today's data is 1,888 chars; this is headroom, not a
 // working limit. Past it, raw_diff="full" pages the stored text.
 const DIFF_BUDGET_CHARS = 12_000;
+// One element larger than the budget allows (a Property carrying a long Annotation, say) is
+// shown as this much of its start — enough to see which element it is.
+const ELEMENT_CLIP_CHARS = 4_000;
+const ROOT_TAG_CLIP_CHARS = 2_000;
+
+const clipTo = (text: string, max: number) => (text.length > max ? `${text.slice(0, max)}…` : text);
 
 /**
  * What changed between two versions of a type's CSDL, at the granularity the CSDL itself
@@ -163,7 +172,7 @@ export function elementDiff(previous: string, current: string): ElementDiff {
   const removed = p.children.filter((el) => !after.has(el));
 
   const diff: ElementDiff = {
-    ...(p.root !== c.root ? { root_previous: p.root, root_current: c.root } : {}),
+    ...(p.root !== c.root ? { root_previous: clipTo(p.root, ROOT_TAG_CLIP_CHARS), root_current: clipTo(c.root, ROOT_TAG_CLIP_CHARS) } : {}),
     added: [],
     removed: [],
     added_count: added.length,
@@ -171,8 +180,9 @@ export function elementDiff(previous: string, current: string): ElementDiff {
     unchanged_count: c.children.length - added.length,
   };
 
-  // Interleave so a cut diff still shows both sides rather than all of one.
-  let used = 0;
+  // Interleave so a cut diff still shows both sides rather than all of one. The budget
+  // applies from the first element: there is no free one, however large.
+  let remaining = DIFF_BUDGET_CHARS;
   for (let i = 0; i < Math.max(added.length, removed.length); i++) {
     for (const [list, source] of [
       [diff.added, added],
@@ -180,12 +190,19 @@ export function elementDiff(previous: string, current: string): ElementDiff {
     ] as const) {
       const el = source[i];
       if (el === undefined) continue;
-      if (used + el.length > DIFF_BUDGET_CHARS && used > 0) {
-        diff.truncated = true;
+      if (el.length <= remaining) {
+        list.push(el);
+        remaining -= el.length;
         continue;
       }
-      list.push(el);
-      used += el.length;
+      diff.truncated = true;
+      // Too large to show whole. A side with nothing on it yet gets the element's start,
+      // so the diff never reads as "nothing added" when something was.
+      const room = Math.min(remaining, ELEMENT_CLIP_CHARS);
+      if (list.length === 0 && room > 0) {
+        list.push(`${el.slice(0, room)}…`);
+        remaining -= room;
+      }
     }
   }
   return diff;
@@ -217,7 +234,10 @@ export function describeRawDiff(rawDiff: string): Record<string, unknown> {
   const current = typeof parsed?.current === 'string' ? parsed.current : null;
   const previous = typeof parsed?.previous === 'string' ? parsed.previous : null;
 
-  if (current !== null && previous !== null) return { kind: 'element_diff', ...elementDiff(previous, current) };
+  if (current !== null && previous !== null) {
+    const diff = elementDiff(previous, current);
+    return { kind: 'element_diff', ...diff, ...(diff.truncated ? { note: 'Diff cut to fit; added_count and removed_count are complete. raw_diff="full" returns the stored text.' } : {}) };
+  }
   const only = current ?? previous;
   if (only !== null) {
     const window = rawWindow(only, 0, DIFF_BUDGET_CHARS);

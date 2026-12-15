@@ -2,7 +2,7 @@ import { z } from 'zod';
 import type { DatabaseSync } from 'node:sqlite';
 import { getPermissionsForObject } from '../permissions.js';
 import { CHANGE_SUMMARY_COLUMNS, describeRawDiff, rawWindow, toSummary } from '../change-rows.js';
-import { fitRows, jsonError, jsonResult, page } from './respond.js';
+import { RESPONSE_CEILING_CHARS, fitRows, jsonError, jsonResult, page } from './respond.js';
 
 export const name = 'get_change_detail';
 export const description =
@@ -23,6 +23,9 @@ export const inputSchema = z.object({
 });
 
 const RELATED_PAGE = 25;
+const PERMISSION_CONTEXT_LIMIT = 10;
+// The permission context is a courtesy here; get_permission_context is where it is paged.
+const PERMISSION_CONTEXT_BUDGET_CHARS = 10_000;
 
 export function handler(
   db: DatabaseSync,
@@ -33,12 +36,14 @@ export function handler(
     | undefined;
   if (!row) return jsonError(`No change record with id ${args.change_id}`);
 
-  const change = toSummary(row, { full: true });
   const mode = args.raw_diff ?? 'diff';
 
   // A window of the stored text is the whole response: the rest was served with the first
-  // call, and repeating it beside each 20,000-character window would double every page.
+  // call, and repeating it beside each 20,000-character window would double every page. The
+  // record is the list-row form for the same reason — a window is escaped a second time
+  // inside the response and can come to twice its length.
   if (mode === 'full') {
+    const change = toSummary(row);
     if (!row.raw_diff) return jsonResult({ change, raw: null, note: 'This change has no stored CSDL diff.' });
     return jsonResult({ change, raw: rawWindow(row.raw_diff, args.raw_offset ?? 0) });
   }
@@ -52,15 +57,34 @@ export function handler(
     .all(...relatedParams, RELATED_PAGE, relatedOffset) as Array<Record<string, unknown>>;
 
   const diff = mode === 'diff' && row.raw_diff ? describeRawDiff(row.raw_diff) : undefined;
-  const permissionContext = row.object_name ? getPermissionsForObject(db, row.object_name, { limit: 10 }).permissions : [];
 
-  const { payload } = fitRows(related.map((r) => toSummary(r)), (kept) => ({
-    change,
+  const permissions = row.object_name ? getPermissionsForObject(db, row.object_name, { limit: PERMISSION_CONTEXT_LIMIT }) : null;
+  const permissionContext = permissions ? fitRows(permissions.permissions, (kept) => kept, PERMISSION_CONTEXT_BUDGET_CHARS).payload : [];
+
+  const build = (change: Record<string, unknown>, parts: Record<string, unknown>) =>
+    fitRows(related.map((r) => toSummary(r)), (kept) => ({
+      change,
+      ...parts,
+      related: page(relatedTotal, relatedOffset, kept.length),
+      related_changes: kept,
+    })).payload;
+
+  const payload = build(toSummary(row, { full: true }), {
     ...(diff ? { diff } : {}),
-    related: page(relatedTotal, relatedOffset, kept.length),
-    related_changes: kept,
     permission_context: permissionContext,
-  }));
+    // How many permissions touch the object in all — permission_context is the narrowest few.
+    ...(permissions ? { permission_context_total_count: permissions.total_matching_count } : {}),
+  });
+  if (JSON.stringify(payload).length <= RESPONSE_CEILING_CHARS) return jsonResult(payload);
 
-  return jsonResult(payload);
+  // Every part above is bounded in characters, but escaping can double a part made of quotes
+  // and backslashes, and the parts add up. Rather than have guard() withhold the record, send
+  // it in list-row form and point at the calls that return the rest.
+  return jsonResult(
+    build(toSummary(row), {
+      note:
+        'This record is too large to return whole, so its text is clipped and the diff and permission context are left out. ' +
+        'raw_diff="full" returns the stored CSDL in windows; get_permission_context returns the permissions.',
+    }),
+  );
 }

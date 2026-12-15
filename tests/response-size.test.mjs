@@ -12,10 +12,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
-import { SCHEMA_SQL } from '../scripts/schema.js';
+import * as sqliteVec from 'sqlite-vec';
+import { SCHEMA_SQL, EMBEDDING_DIMENSIONS, openDbWithVec } from '../scripts/schema.js';
+import { SEARCH_WINDOW } from '../dist/search.js';
 import { RESPONSE_CEILING_CHARS, RESPONSE_TARGET_CHARS, fitRows, guard, page, resultChars } from '../dist/tools/respond.js';
 import { childElements, elementDiff, rawWindow, toSummary } from '../dist/change-rows.js';
-import { deltaResult } from '../dist/tools/app-helpers.js';
+import { fitGraph } from '../dist/tools/app-helpers.js';
 import * as getRecentChanges from '../dist/tools/get-recent-changes.js';
 import * as getObjectHistory from '../dist/tools/get-object-history.js';
 import * as searchChanges from '../dist/tools/search-changes.js';
@@ -85,6 +87,15 @@ function buildDb() {
     'not json at all '.repeat(3000), '2026-12-01', 'seed-entra-ms');
   insertChange.run('2026-12-02T02:00:00Z', 'v1.0', 'EntityType', 'user', 'newProp', 'added', 'property', null, '"Edm.String"', 'added newProp on user', null,
     '2026-12-02', 'self');
+  // One changed child element far larger than the diff budget, on each side.
+  const hugeChild = (tag) => `<EntityType Name="hugeChildType"><Property Name="p" Type="Edm.String"><Annotation Term="Core.LongDescription" String="${tag.repeat(35_000)}" /></Property></EntityType>`;
+  insertChange.run('2026-12-03T02:00:00Z', 'beta', 'EntityType', 'hugeChildType', 'p', 'modified', 'property', null, null, 'modified p on hugeChildType',
+    JSON.stringify({ current: hugeChild('ab'), previous: hugeChild('cd') }), '2026-12-03', 'seed-entra-ms');
+  // Text that doubles when escaped, in every field at once, on an object with permission context.
+  const quotes = '"\\'.repeat(50_000);
+  const quotedChildren = (tag) => `<EnumType Name="x">${Array.from({ length: 300 }, (_, i) => `<Member Name="${tag}${i}" Value="${'"'.repeat(40)}" />`).join('')}</EnumType>`;
+  insertChange.run('2026-12-04T02:00:00Z', 'v1.0', 'EntityType', 'user', 'quoted', 'modified', 'property', quotes, quotes, quotes,
+    JSON.stringify({ current: quotedChildren('new'), previous: quotedChildren('old') }), '2026-12-04', 'seed-entra-ms');
   db.exec('COMMIT');
 
   const insertPermission = db.prepare(
@@ -124,7 +135,8 @@ function buildDb() {
 
 const db = buildDb();
 const hotIds = db.prepare('SELECT id FROM changes WHERE object_name = ? ORDER BY id').all(HOT_OBJECT).map((r) => r.id);
-const idOf = (objectName) => db.prepare('SELECT id FROM changes WHERE object_name = ?').get(objectName).id;
+const idOf = (objectName) => db.prepare('SELECT id FROM changes WHERE object_name = ? ORDER BY id').get(objectName).id;
+const QUOTED_ID = db.prepare(`SELECT id FROM changes WHERE property_name = 'quoted'`).get().id;
 const json = (result) => JSON.parse(result.content[0].text);
 
 /** Follow next_offset to the end. `call` takes an offset and returns { rows, next }. */
@@ -158,6 +170,9 @@ const WORST_CASES = [
   [getChangeDetail, { change_id: idOf('brandNewType') }],
   [getChangeDetail, { change_id: idOf('oddType') }],
   [getChangeDetail, { change_id: idOf('user') }],
+  [getChangeDetail, { change_id: idOf('hugeChildType') }],
+  [getChangeDetail, { change_id: QUOTED_ID }],
+  [getChangeDetail, { change_id: QUOTED_ID, raw_diff: 'full' }],
   [getPermissionContext, { object_name: 'user', limit: 50 }],
   [getPermissionContext, { object_name: 'user', limit: 50, endpoints_limit: 200 }],
   [getPermissionContext, { object_name: 'user', permission_name: BIG_PERMISSION, endpoints_limit: 200 }],
@@ -202,8 +217,9 @@ test('every tool stays under the response ceiling on its worst case', async () =
 test('the list tools fit the response target, not just the ceiling', async () => {
   for (const [tool, args] of WORST_CASES.filter(([t]) => [getObjectHistory, getRecentChanges, searchChanges, getChangeDetail, getPermissionContext, schemaChangeReport].includes(t))) {
     const result = await tool.handler(db, args);
-    // A raw window is escaped a second time inside the response, so it alone may pass the target.
-    if (args.raw_diff === 'full') continue;
+    // A raw window is escaped a second time inside the response, so it alone may pass the target;
+    // the all-quotes record is the ceiling's test, not the target's.
+    if (args.raw_diff === 'full' || args.change_id === QUOTED_ID) continue;
     assert.ok(resultChars(result) <= RESPONSE_TARGET_CHARS, `${tool.name} ${JSON.stringify(args)} is ${resultChars(result)} chars`);
     assert.doesNotThrow(() => json(result), `${tool.name} returns one JSON document`);
   }
@@ -254,7 +270,7 @@ test('get_recent_changes pages through every change exactly once', async () => {
   assert.ok(firstPage.returned < 200, 'a 200-row page of long rows is trimmed to fit');
   assert.ok(firstPage.overview.top_objects.some((o) => o.object_name === HOT_OBJECT && o.changes === HOT_CHANGES));
 
-  const whole = json(getRecentChanges.handler(db, { since: '2026-12-02' }));
+  const whole = json(getRecentChanges.handler(db, { since: '2026-12-02', object_name: 'user', change_kind: 'added' }));
   assert.deepEqual([whole.total_count, whole.returned, whole.next_offset], [1, 1, null]);
   assert.ok(!('overview' in whole), 'no overview when the page is the whole result');
 });
@@ -265,6 +281,85 @@ test('search_changes pages without repeating a result', async () => {
     return { rows: p.results, next: p.next_offset };
   });
   assert.deepEqual(rows.map((r) => r.id).sort((a, b) => a - b), hotIds);
+});
+
+test('search_changes accepts every next_offset it returns', async () => {
+  // 320 matches at 50 a page: the continuation after offset 200 is 250, which a schema capped
+  // at 200 rejected, leaving the last 70 matches unreachable.
+  const rows = await pageThrough(async (offset) => {
+    const args = searchChanges.inputSchema.parse({ query: 'changelog prose', mode: 'keyword', limit: 50, offset });
+    const p = json(await searchChanges.handler(db, args));
+    return { rows: p.results, next: p.next_offset };
+  });
+  assert.equal(new Set(rows.map((r) => r.id)).size, OTHER_CHANGES);
+});
+
+test('search_changes says so when there are more matches than it ranks', async () => {
+  const many = new DatabaseSync(':memory:');
+  many.exec(SCHEMA_SQL);
+  const insert = many.prepare(
+    `INSERT INTO changes (detected_at, endpoint, object_name, change_kind, description, snapshot_date) VALUES ('2026-12-01T02:00:00Z', 'beta', ?, 'added', 'zeta', '2026-12-01')`,
+  );
+  for (let i = 0; i < SEARCH_WINDOW + 20; i++) insert.run(`zetaThing${i}`);
+
+  let last;
+  const rows = await pageThrough(async (offset) => {
+    const args = searchChanges.inputSchema.parse({ query: 'zeta', mode: 'keyword', limit: 50, offset });
+    last = json(await searchChanges.handler(many, args));
+    assert.ok(last.next_offset !== null || !('capped_at' in last) || offset + last.returned === SEARCH_WINDOW);
+    return { rows: last.results, next: last.next_offset };
+  });
+  assert.equal(new Set(rows.map((r) => r.id)).size, SEARCH_WINDOW, 'the whole window is reachable');
+  assert.equal(last.capped_at, SEARCH_WINDOW, 'and the last page says the ranking went on');
+  assert.throws(() => searchChanges.inputSchema.parse({ query: 'zeta', offset: SEARCH_WINDOW }));
+
+  const few = json(await searchChanges.handler(db, { query: 'brandNewType', mode: 'keyword' }));
+  assert.ok(few.next_offset === null && !('capped_at' in few));
+});
+
+test('hybrid search pages are slices of one ranking', async (t) => {
+  // Keyword and semantic rank the same rows in different orders. Fused from lists that grew
+  // with the offset, a row deep in both overtook rows already served and page two repeated
+  // page one. Runs the real path: sqlite-vec for the neighbours, the embeddings call stubbed.
+  let vec;
+  try {
+    vec = openDbWithVec(DatabaseSync, sqliteVec, ':memory:');
+  } catch (err) {
+    t.skip(`sqlite-vec did not load here (${err.message})`);
+    return;
+  }
+  const insert = vec.prepare(
+    `INSERT INTO changes (detected_at, endpoint, object_name, change_kind, description, snapshot_date) VALUES ('2026-12-01T02:00:00Z', 'beta', ?, 'added', ?, '2026-12-01')`,
+  );
+  const embed = vec.prepare('INSERT INTO change_embeddings (rowid, embedding) VALUES (?, ?)');
+  const direction = (angle) => {
+    const v = new Float32Array(EMBEDDING_DIMENSIONS);
+    v[0] = Math.cos(angle);
+    v[1] = Math.sin(angle);
+    return v;
+  };
+  const ROWS = 24;
+  for (let i = 0; i < ROWS; i++) {
+    // Keyword rank falls with i (fewer hits on "alpha"); semantic rank rises with it.
+    const { lastInsertRowid } = insert.run(`thing${i}`, 'alpha '.repeat(ROWS - i));
+    embed.run(BigInt(lastInsertRowid), Buffer.from(direction(((ROWS - i) / ROWS) * 1.5).buffer));
+  }
+
+  process.env.OPENAI_API_KEY = 'test-key';
+  t.after(() => delete process.env.OPENAI_API_KEY);
+  t.mock.method(globalThis, 'fetch', async () => ({ ok: true, status: 200, json: async () => ({ data: [{ embedding: Array.from(direction(0)) }] }) }));
+
+  const whole = json(await searchChanges.handler(vec, { query: 'alpha', limit: 50 }));
+  assert.equal(whole.mode, 'hybrid');
+  assert.equal(whole.results.length, ROWS);
+
+  for (const limit of [2, 5]) {
+    const rows = await pageThrough(async (offset) => {
+      const p = json(await searchChanges.handler(vec, { query: 'alpha', limit, offset }));
+      return { rows: p.results, next: p.next_offset };
+    });
+    assert.deepEqual(rows.map((r) => r.id), whole.results.map((r) => r.id), `pages of ${limit} are the one ranking, in order`);
+  }
 });
 
 test('get_change_detail pages through its related changes', async () => {
@@ -396,6 +491,49 @@ test('a diff too large to return is cut with its true counts kept', () => {
   assert.ok(JSON.stringify(diff).length < RESPONSE_TARGET_CHARS);
 });
 
+test('one changed element larger than the budget is cut, not sent whole', () => {
+  const child = (tag) => `<E><Property Name="p"><Annotation String="${tag.repeat(40_000)}" /></Property></E>`;
+  const diff = elementDiff(child('ab'), child('cd'));
+  assert.equal(diff.truncated, true);
+  assert.deepEqual([diff.added_count, diff.removed_count, diff.added.length, diff.removed.length], [1, 1, 1, 1]);
+  assert.ok(diff.added[0].startsWith('<Property Name="p">') && diff.added[0].endsWith('…'));
+  assert.ok(JSON.stringify(diff).length < RESPONSE_TARGET_CHARS);
+
+  const detail = json(getChangeDetail.handler(db, { change_id: idOf('hugeChildType') }));
+  assert.equal(detail.diff.truncated, true);
+  assert.match(detail.diff.note, /raw_diff="full"/);
+  assert.ok(detail.diff.added[0].length < 5000);
+});
+
+test('a record that cannot fit even in parts is returned clipped, never withheld', () => {
+  const result = getChangeDetail.handler(db, { change_id: QUOTED_ID });
+  assert.ok(!result.isError);
+  assert.ok(resultChars(result) <= RESPONSE_CEILING_CHARS);
+  assert.equal(guard('get_change_detail', result), result);
+
+  const detail = json(result);
+  assert.match(detail.note, /too large to return whole/);
+  assert.equal(detail.change.description_truncated, true);
+  assert.ok(!('diff' in detail) && !('permission_context' in detail));
+
+  // The same record's stored diff is still reachable, a window at a time.
+  const stored = db.prepare('SELECT raw_diff FROM changes WHERE id = ?').get(QUOTED_ID).raw_diff;
+  let text = '';
+  for (let offset = 0; offset !== null; ) {
+    const page = getChangeDetail.handler(db, { change_id: QUOTED_ID, raw_diff: 'full', raw_offset: offset });
+    assert.ok(resultChars(page) <= RESPONSE_CEILING_CHARS);
+    text += json(page).raw.text;
+    offset = json(page).raw.next_offset;
+  }
+  assert.equal(text, stored);
+});
+
+test('get_change_detail says how many permissions its context was drawn from', () => {
+  const detail = json(getChangeDetail.handler(db, { change_id: idOf('user') }));
+  assert.equal(detail.permission_context_total_count, USER_PERMISSIONS + 1);
+  assert.ok(detail.permission_context.length > 0 && detail.permission_context.length <= 10);
+});
+
 // ---------- the shared pieces ----------
 
 test('page() and rawWindow() end with a null next_offset', () => {
@@ -447,21 +585,50 @@ test('schema_change_report shrinks an oversized graph and says so', () => {
   assert.ok(!('limit_applied' in byDefault), 'the default graph is returned as built');
 });
 
-test('a delta too dense to send twice keeps the app copy whole and abridges the text', () => {
-  const nodes = Array.from({ length: 40 }, (_, i) => ({ id: `n${i}`, kind: 'EntityType', label: `n${i}`, data: { change_count: i, endpoint: 'v1.0' } }));
-  const edges = Array.from({ length: 240 }, (_, i) => {
-    const [source, target, label] = [`n${i % 40}`, `n${(i * 7) % 40}`, `navigationProperty${i}`];
-    return { id: `${source}|navigation_property|${target}|${label}`, source, target, kind: 'navigation_property', label };
-  });
-  const delta = { nodes, edges, message: 'dense' };
+test('a graph too dense to send twice is rebuilt smaller, with both copies the same graph', () => {
+  // Dense like deviceManagement: every node linked to several others by long-named properties.
+  const builds = [];
+  const dense = (limit) => {
+    builds.push(limit);
+    const n = limit ?? 40;
+    const nodes = Array.from({ length: n }, (_, i) => ({ id: `n${i}`, kind: 'EntityType', label: `n${i}`, data: { change_count: i, endpoint: 'v1.0' } }));
+    const edges = [];
+    for (let i = 0; i < n; i++) {
+      for (let j = 1; j <= 8; j++) {
+        const [source, target, label] = [`n${i}`, `n${(i + j) % n}`, `navigationPropertyWithALongName${i}x${j}`];
+        edges.push({ id: `${source}|navigation_property|${target}|${label}`, source, target, kind: 'navigation_property', label });
+      }
+    }
+    return { nodes, edges, message: `${n} nodes` };
+  };
+  const toResult = (delta) => ({ content: [{ type: 'text', text: `${delta.message}\n${JSON.stringify(delta.edges.map(({ source, kind, target, label }) => ({ source, kind, target, label })))}` }], structuredContent: delta });
 
-  const result = deltaResult(delta, delta);
+  assert.ok(resultChars(toResult(dense(undefined))) > RESPONSE_CEILING_CHARS, 'the fixture really is too large as first built');
+  builds.length = 0;
+
+  const result = fitGraph(dense, toResult);
   assert.ok(resultChars(result) <= RESPONSE_CEILING_CHARS);
-  assert.equal(result.structuredContent.edges.length, 240, "the app's copy is never cut");
-  assert.match(result.content[0].text, /text abridged to fit/);
+  assert.equal(builds[0], undefined, "the builder's own default is tried first");
+  assert.ok(result.structuredContent.nodes.length < 40 && result.structuredContent.nodes.length >= 5);
+  const textEdges = JSON.parse(result.content[0].text.split('\n')[1]);
+  assert.equal(textEdges.length, result.structuredContent.edges.length, 'the text copy has every edge the app copy has');
+  assert.ok(textEdges.length > 0);
 
-  const small = { nodes: nodes.slice(0, 3), edges: edges.slice(0, 3), message: 'small' };
-  const text = deltaResult(small, small).content[0].text;
-  assert.ok(!text.includes('abridged'));
-  assert.equal(JSON.parse(text.match(/```json\n([\s\S]*?)\n```/)[1]).edges.length, 3);
+  // A graph that fits is built once and returned as built.
+  builds.length = 0;
+  const small = fitGraph((limit) => { builds.push(limit); return { nodes: [1, 2, 3], edges: [] }; }, () => ({ content: [{ type: 'text', text: 'ok' }] }));
+  assert.deepEqual([builds, small.content[0].text], [[undefined], 'ok']);
+
+  assert.deepEqual(fitGraph(() => ({ error: 'nope' }), toResult), { error: 'nope' });
+});
+
+test('an expansion in a host without structuredContent still carries its edges', () => {
+  // What bridge.ts parseFencedDelta reads: the fenced JSON in the text block.
+  for (const node_id of ['deviceManagement', 'directoryObject']) {
+    const result = expandSchemaNode.handler(db, { node_id, kind: 'EntityType', endpoint: 'beta' });
+    const fenced = JSON.parse(result.content[0].text.match(/```json\n([\s\S]*?)\n```/)[1]);
+    assert.equal(fenced.edges.length, result.structuredContent.edges.length);
+    assert.equal(fenced.nodes.length, result.structuredContent.nodes.length);
+    assert.ok(fenced.edges.length > 50, `${node_id} is a dense neighbourhood`);
+  }
 });

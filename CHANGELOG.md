@@ -31,6 +31,13 @@ GitHub release notes (scripts/extract-changelog.js).
   place of `total_matching_count` and `permissions_shown`.
 - `schema_change_report` edges no longer carry an `id` (it repeated the other four fields),
   and a `limit` too large to fit is reduced, with `truncated` and `limit_applied` saying so.
+- `search_changes` ranks its best 500 matches for a query and serves every page from that one
+  ranking, where each call used to rank only as many as it returned. Results past the first
+  page are now reachable; hybrid order can differ slightly from 1.0.0, because rows are
+  scored on their rank in both lists further down.
+- Visualiser: a neighbourhood too dense to send is opened with fewer neighbours (the
+  most-changed), and its message says how many of how many are shown. Nothing in today's
+  schema is that dense.
 - Responses are compact JSON, no longer indented.
 
 ### Added
@@ -38,6 +45,8 @@ GitHub release notes (scripts/extract-changelog.js).
 - Paging on every list: `offset` on `get_recent_changes`, `get_object_history`,
   `search_changes` and `get_permission_context`, and `related_offset` on
   `get_change_detail`. Pass a response's `next_offset` back to get the next page.
+- `get_change_detail`: `permission_context_total_count`, how many permissions touch the
+  object in all. `permission_context` has always been the narrowest ten.
 - `get_object_history`: `limit` and `order` (`asc` or `desc`).
 - An `overview` on `get_recent_changes` and `get_object_history` whenever a page is only
   part of the result: counts by change kind, the date range and the busiest objects, for

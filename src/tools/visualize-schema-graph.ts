@@ -1,7 +1,8 @@
 import { z } from 'zod';
 import type { DatabaseSync } from 'node:sqlite';
 import { buildEntityGraph, buildPermissionGraph, buildRoleGraph, normalizeSince } from '../schema-graph.js';
-import { fail, deltaResult } from './app-helpers.js';
+import type { GraphResult } from '../schema-graph.js';
+import { ok, fail, deltaText, fitGraph } from './app-helpers.js';
 
 export const name = 'visualize_schema_graph';
 export const description =
@@ -29,15 +30,18 @@ export function handler(
 ) {
   const view = args.view ?? 'entity';
   const focusObject = args.focus_object;
-  const result =
+  const build = (limit: number | undefined) =>
     view === 'permission'
-      ? buildPermissionGraph(db, { focusObject, since: args.since })
+      ? buildPermissionGraph(db, { focusObject, since: args.since, limit })
       : view === 'role'
-        ? buildRoleGraph(db, { focusObject, since: args.since })
-        : buildEntityGraph(db, { endpoint: args.endpoint, focusObject, since: args.since });
+        ? buildRoleGraph(db, { focusObject, since: args.since, limit })
+        : buildEntityGraph(db, { endpoint: args.endpoint, focusObject, since: args.since, limit });
 
-  if ('error' in result) return fail(result.error);
+  const opened = fitGraph(build, (result) => seedResult(result, view, args.since));
+  return 'error' in opened ? fail(opened.error) : opened;
+}
 
+function seedResult(result: GraphResult, view: 'entity' | 'permission' | 'role', since: string | undefined) {
   const focusText = result.focus_object ? `focused on "${result.focus_object}"` : 'overview of the most consequential nodes';
   const endpointText = result.endpoint ? ` (${result.endpoint})` : '';
   const message = `${view} view ${focusText}${endpointText} — ${result.nodes.length} of ${result.total_count} shown${result.truncated ? ', subset' : ''}`;
@@ -49,12 +53,12 @@ export function handler(
     view: result.view,
     endpoint: result.endpoint,
     snapshot_date: result.snapshot_date,
-    since: normalizeSince(args.since),
+    since: normalizeSince(since),
     nodes: result.nodes,
     edges: result.edges,
     message,
     total_count: result.total_count,
     truncated: result.truncated,
   };
-  return deltaResult({ nodes: result.nodes, edges: result.edges, message }, seed);
+  return ok(deltaText({ nodes: result.nodes, edges: result.edges, message }), seed);
 }

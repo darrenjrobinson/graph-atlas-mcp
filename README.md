@@ -132,13 +132,15 @@ falls back to `./graph-atlas.db` in the current working directory.
 ### Response sizes and paging
 
 Every tool response is sized to fit a single tool result: lists aim for 24,000 characters,
-and nothing over 60,000 leaves the server. Nothing is dropped to get there. A list that
-doesn't fit comes back in pages, and says so:
+and nothing over 60,000 leaves the server. A list that doesn't fit comes back in pages, and
+says so:
 
 - **Lists are paged.** `get_recent_changes`, `get_object_history` and
   `get_permission_context` return `total_count`, `returned`, `offset` and `next_offset`.
   Pass `next_offset` back as `offset` for the next page; `null` means that was the last
-  one. `search_changes` does the same without a total, which a ranked search doesn't have.
+  one. `search_changes` does the same without a total, which a ranked search doesn't have:
+  it ranks its best 500 matches, every page is a slice of that one ranking, and `capped_at`
+  on the last page means there were more — refine the query to reach them.
   When a page is only part of the result, an `overview` (counts by change kind, the date
   range, the busiest objects) describes all of it.
 - **List rows are summaries.** They carry every field of a change except the CSDL diff,
@@ -147,14 +149,18 @@ doesn't fit comes back in pages, and says so:
 - **`get_change_detail` is where the diff is.** By default it returns the child elements
   added and removed between the two versions of the type, not the two versions.
   `raw_diff: "full"` returns the stored before/after text in 20,000-character windows
-  (`raw.next_offset` → `raw_offset`), and `related_offset` pages the related changes.
+  (`raw.next_offset` → `raw_offset`), and `related_offset` pages the related changes. A
+  diff too large to show sets `truncated` and keeps its true `added_count` and
+  `removed_count`.
 - **A permission's endpoints are paged too.** Listing the permissions for an object shows
   10 endpoints each; naming a permission shows 100. Either way
   `graph_endpoints_total_count`, `graph_endpoints_by_method` and
   `graph_endpoints_next_offset` (→ `endpoints_offset`) reach the rest, and
   `endpoint_filter` narrows them (`"/users"`, `"POST"`).
 - **A graph has no pages.** If `schema_change_report` is asked for more nodes than fit,
-  it builds a smaller graph, sets `truncated` and reports `limit_applied`.
+  it builds a smaller graph, sets `truncated` and reports `limit_applied`. The visualiser
+  does the same for a neighbourhood too dense to send: it opens with the most-changed
+  neighbours and its message says how many of how many are shown.
 
 `npm run measure` prints each tool's response size for the largest cases in your database.
 

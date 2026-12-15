@@ -24,8 +24,17 @@ export interface ChangeRow {
   source: string;
 }
 
-// The tool caps limit at 50 and offset at 200; a page deep into the results needs both fetched.
-const MAX_FETCH = 251;
+/**
+ * How far into a ranking search_changes can page. Every search ranks this many candidates
+ * whatever page is asked for, and pages are slices of that one ranking. It has to be a fixed
+ * number, not "as many as this page needs": Reciprocal Rank Fusion scores a row by its rank in
+ * every list it appears in, so fusing deeper lists for a later page reorders the rows already
+ * served, and offset then repeats some and skips others.
+ */
+export const SEARCH_WINDOW = 500;
+
+// sqlite-vec refuses a KNN query for more neighbours than this.
+const VEC_K_MAX = 4096;
 
 const STOPWORDS = new Set(['the', 'a', 'an', 'to', 'for', 'of', 'in', 'on', 'and', 'or', 'has', 'have', 'been', 'is', 'are']);
 
@@ -53,7 +62,7 @@ export function keywordSearch(
   const terms = tokenize(query);
   if (terms.length === 0) return [];
 
-  const limit = Math.min(opts.limit ?? 10, MAX_FETCH);
+  const limit = Math.min(opts.limit ?? 10, SEARCH_WINDOW + 1);
   const conditions = terms.map(() => `searchable LIKE ?`).join(' OR ');
   const params: SQLInputValue[] = terms.map((t) => `%${t}%`);
 
@@ -120,9 +129,9 @@ export function semanticSearch(
   queryEmbedding: Float32Array,
   opts: { endpoint?: string; limit?: number } = {},
 ): Array<ChangeRow & { score: number }> {
-  const limit = Math.min(opts.limit ?? 10, MAX_FETCH);
+  const limit = Math.min(opts.limit ?? 10, SEARCH_WINDOW + 1);
   // Over-fetch before the endpoint filter so filtering doesn't starve the KNN result set.
-  const k = opts.endpoint ? limit * 4 : limit;
+  const k = Math.min(opts.endpoint ? limit * 4 : limit, VEC_K_MAX);
   const vecBuffer = Buffer.from(queryEmbedding.buffer, queryEmbedding.byteOffset, queryEmbedding.byteLength);
 
   try {
@@ -174,44 +183,51 @@ function reciprocalRankFusion(
     });
   }
 
+  // id breaks ties (a row first in one list scores the same as a row first in the other),
+  // so the order never depends on which list happened to be read first.
   return Array.from(fused.values())
-    .sort((a, b) => b.score - a.score)
+    .sort((a, b) => b.score - a.score || b.row.id - a.row.id)
     .slice(0, limit)
     .map(({ row, score }) => ({ ...row, score }));
 }
 
 /**
- * One page of search results. Each ranked list is fetched one row past the page, so has_more
- * is known without a second query; `offset` then slices the fused ranking.
+ * One page of search results: a slice of the query's ranking, which is built the same way —
+ * from SEARCH_WINDOW candidates a list — for every page (see SEARCH_WINDOW). `capped` says
+ * the ranking went on past the window, so the last page is not the last match.
  */
 export async function hybridSearch(
   db: DatabaseSync,
   query: string,
   opts: { endpoint?: string; limit?: number; offset?: number; mode?: 'hybrid' | 'semantic' | 'keyword' } = {},
-): Promise<{ mode: 'hybrid' | 'semantic' | 'keyword'; results: Array<ChangeRow & { score: number }>; has_more: boolean }> {
+): Promise<{ mode: 'hybrid' | 'semantic' | 'keyword'; results: Array<ChangeRow & { score: number }>; has_more: boolean; capped: boolean }> {
   const limit = opts.limit ?? 10;
   const offset = opts.offset ?? 0;
-  const fetch = offset + limit + 1;
-  const fetchOpts = { endpoint: opts.endpoint, limit: fetch };
+  // One past the window, so a ranking that continues beyond it can be told from one that ends there.
+  const pool = { endpoint: opts.endpoint, limit: SEARCH_WINDOW + 1 };
   const requestedMode = opts.mode ?? 'hybrid';
 
-  const pageOf = (mode: 'hybrid' | 'semantic' | 'keyword', ranked: Array<ChangeRow & { score: number }>) => ({
-    mode,
-    results: ranked.slice(offset, offset + limit),
-    has_more: ranked.length > offset + limit,
-  });
+  const pageOf = (mode: 'hybrid' | 'semantic' | 'keyword', ranked: Array<ChangeRow & { score: number }>) => {
+    const window = ranked.slice(0, SEARCH_WINDOW);
+    return {
+      mode,
+      results: window.slice(offset, offset + limit),
+      has_more: window.length > offset + limit,
+      capped: ranked.length > SEARCH_WINDOW,
+    };
+  };
 
-  if (requestedMode === 'keyword') return pageOf('keyword', keywordSearch(db, query, fetchOpts));
+  if (requestedMode === 'keyword') return pageOf('keyword', keywordSearch(db, query, pool));
 
   const queryEmbedding = await embedQuery(query);
   if (!queryEmbedding) {
     // No OpenAI key (or the call failed) — degrade to keyword-only, same as PRD §7.5 requires.
-    return pageOf('keyword', keywordSearch(db, query, fetchOpts));
+    return pageOf('keyword', keywordSearch(db, query, pool));
   }
 
-  const semanticResults = semanticSearch(db, queryEmbedding, fetchOpts);
+  const semanticResults = semanticSearch(db, queryEmbedding, pool);
   if (requestedMode === 'semantic') return pageOf('semantic', semanticResults);
 
-  const keywordResults = keywordSearch(db, query, fetchOpts);
-  return pageOf('hybrid', reciprocalRankFusion([keywordResults, semanticResults], fetch));
+  const keywordResults = keywordSearch(db, query, pool);
+  return pageOf('hybrid', reciprocalRankFusion([keywordResults, semanticResults], SEARCH_WINDOW + 1));
 }

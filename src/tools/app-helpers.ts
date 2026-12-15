@@ -1,11 +1,13 @@
 import type { Delta } from '../schema-graph.js';
-import { RESPONSE_CEILING_CHARS } from './respond.js';
+import { RESPONSE_CEILING_CHARS, resultChars } from './respond.js';
+import type { ToolResult } from './respond.js';
 
-// Just under the ceiling guard() enforces, so a reduced result is never a withheld one. It is
-// deliberately not the lower response target: the densest neighbourhoods in today's schema
-// come to 53,000 characters, and abridging those would take the edges away from a model that
-// only sees the text block. This is for the schema outgrowing that, not for trimming it now.
-const APP_RESULT_BUDGET_CHARS = Math.floor(RESPONSE_CEILING_CHARS * 0.9);
+// A graph result may use most of the ceiling guard() enforces, not just the lower response
+// target: it travels twice (see fitGraph), and the densest neighbourhoods in today's schema
+// come to 53,000 characters that way. Trimming those to the target would halve what the
+// canvas shows for exactly the nodes people open it to explore.
+const GRAPH_RESULT_BUDGET_CHARS = Math.floor(RESPONSE_CEILING_CHARS * 0.9);
+const MIN_GRAPH_NODES = 5;
 
 /**
  * Result helpers shared by the MCP App tools. Node ids/labels are rendered into the
@@ -35,29 +37,52 @@ function clipText(data: Record<string, unknown>): Record<string, unknown> {
   return out;
 }
 
-type TextDetail = 'full' | 'bare-nodes' | 'no-edges';
-
 /** Delta rendered for the text block: message plus compact node/edge JSON. */
-export function deltaText(delta: Delta, detail: TextDetail = 'full'): string {
-  const nodes = delta.nodes.map((n) => ({ id: n.id, kind: n.kind, label: n.label, ...(detail === 'full' ? clipText(n.data) : {}) }));
-  const edges = detail === 'no-edges' ? [] : delta.edges.map(({ source, kind, target, label }) => ({ source, kind, target, label }));
-  const note = detail === 'full' ? '' : ` (text abridged to fit — ${detail === 'no-edges' ? 'edges and node fields' : 'node fields'} are in structuredContent)`;
-  return `${delta.message}${note}\n\`\`\`json\n${JSON.stringify({ nodes, edges })}\n\`\`\``;
+export function deltaText(delta: Delta): string {
+  const nodes = delta.nodes.map((n) => ({ id: n.id, kind: n.kind, label: n.label, ...clipText(n.data) }));
+  const edges = delta.edges.map(({ source, kind, target, label }) => ({ source, kind, target, label }));
+  return `${delta.message}\n\`\`\`json\n${JSON.stringify({ nodes, edges })}\n\`\`\``;
 }
 
 /**
- * A delta as a tool result. The graph travels twice — structuredContent for the app, the text
- * block for the model and for hosts that drop structuredContent — so a dense neighbourhood
- * (deviceManagement, directoryObject: 150+ edges among 40 nodes) costs double. The app's copy
- * is never cut, since the canvas is drawn from it; the text copy gives up node fields, then
- * edges, when the pair would pass the budget.
+ * A graph as a tool result that fits, by building a smaller graph when the first one does not.
+ *
+ * The graph travels twice: structuredContent for the app, and the text block for the model
+ * and for hosts that drop structuredContent, where the app rebuilds the graph from the text
+ * (bridge.ts parseFencedDelta). Both copies must therefore be the same graph. Cutting only
+ * the text copy to save space would hand those hosts nodes with no edges, as a success: the
+ * app would draw it, mark the node expanded and cache it, and no retry could bring the
+ * relationships back. So the two are never trimmed apart — `build` is called again with a
+ * lower node limit, and the builders rank what they keep and say so in the message
+ * ("most-changed 29 of 61 neighbors shown").
+ *
+ * `build` receives undefined first (the builder's own default), then falling limits. A limit
+ * that changes nothing is passed over, not adopted: some builders ignore it (a focused
+ * permission or role — bounded by their own caps) and an overview counts roles or
+ * permissions with it, not nodes. If nothing brings the result under the budget it is
+ * returned as it is and guard() decides — an error the app shows, not a graph missing parts.
  */
-export function deltaResult(delta: Delta, structuredContent: Record<string, unknown>) {
-  const structChars = JSON.stringify(structuredContent).length;
-  let text = deltaText(delta, 'full');
-  for (const detail of ['bare-nodes', 'no-edges'] as const) {
-    if (structChars + text.length <= APP_RESULT_BUDGET_CHARS) break;
-    text = deltaText(delta, detail);
+export function fitGraph<T extends { nodes: unknown[] }>(
+  build: (limit: number | undefined) => T | { error: string },
+  toResult: (graph: T) => ToolResult,
+  budget = GRAPH_RESULT_BUDGET_CHARS,
+): ToolResult | { error: string } {
+  const first = build(undefined);
+  if ('error' in first) return first as { error: string };
+
+  let nodes = (first as T).nodes.length;
+  let best = toResult(first as T);
+  let bestChars = resultChars(best);
+  for (let limit = nodes; bestChars > budget && limit > MIN_GRAPH_NODES; ) {
+    limit = Math.max(MIN_GRAPH_NODES, Math.floor(Math.min(limit, nodes) * 0.75));
+    const next = build(limit);
+    if ('error' in next) break;
+    const result = toResult(next as T);
+    const chars = resultChars(result);
+    if (chars >= bestChars) continue;
+    nodes = (next as T).nodes.length;
+    best = result;
+    bestChars = chars;
   }
-  return ok(text, structuredContent);
+  return best;
 }
