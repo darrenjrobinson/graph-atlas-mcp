@@ -59,8 +59,13 @@ export function expand(args: { node_id: string; kind: NodeKind; view: string; en
   return call<Delta>('expand_schema_node', args);
 }
 
-export async function search(query: string): Promise<SearchResult[]> {
-  const { results } = await call<{ results?: SearchResult[] }>('search_schema_objects', { query });
+/**
+ * The endpoint decides which snapshot entity-type names come from. Left out, the server
+ * searches v1.0 — which is how the search box could never find a beta-only type such as
+ * managedTenants.managedTenant, whatever the endpoint picker said.
+ */
+export async function search(query: string, endpoint?: string): Promise<SearchResult[]> {
+  const { results } = await call<{ results?: SearchResult[] }>('search_schema_objects', { query, ...(endpoint ? { endpoint } : {}) });
   return results ?? [];
 }
 

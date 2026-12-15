@@ -66,6 +66,15 @@ GitHub release notes (scripts/extract-changelog.js).
   id, so every edge after the first was discarded.
 - Visualiser: the change timeline was sent every event's description whole, which for
   backfilled changelog entries is up to 4,400 characters each. They are now clipped to 400.
+- Visualiser: the search box looked only in v1.0, whichever endpoint was selected, so a type
+  that exists only in beta (`managedTenants.managedTenant`, for one) could not be found.
+- Visualiser: *History* on a type with no changes in the chosen window looked like it did
+  nothing. The answer was reported as an error, in red, in the status bar, and the panel
+  the button sits in did not change. `get_node_timeline` now answers "no recorded changes"
+  as a result, and the panel says so under a *Change history* heading that names the
+  window. The button shows *Loading…* while it waits, stays as *Refresh history* so the
+  timeline can be fetched again for a longer window, and a lookup that does fail is
+  reported in the panel as well as the status bar.
 
 ## [1.0.0] - 2026-12-13
 

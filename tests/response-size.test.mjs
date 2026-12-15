@@ -572,6 +572,17 @@ test('guard() withholds an oversized result and says how to narrow it', (t) => {
   assert.equal(guard('some_tool', fine), fine);
 });
 
+test('get_node_timeline answers "no changes" as a result, not an error', () => {
+  const none = getNodeTimeline.handler(db, { node_id: 'managedTenants.managedTenant', since: '90' });
+  assert.ok(!none.isError);
+  assert.deepEqual([none.structuredContent.total, none.structuredContent.events], [0, []]);
+  assert.match(none.content[0].text, /no recorded changes since \d{4}-\d{2}-\d{2}/);
+
+  const some = getNodeTimeline.handler(db, { node_id: 'thing0', limit: 50 });
+  assert.ok(some.structuredContent.total > 0);
+  assert.ok(some.structuredContent.events.every((e) => !e.description || e.description.length <= 401), 'long descriptions are clipped');
+});
+
 // ---------- the graph tools ----------
 
 test('schema_change_report shrinks an oversized graph and says so', () => {

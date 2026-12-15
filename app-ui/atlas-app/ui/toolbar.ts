@@ -71,6 +71,11 @@ export function getEndpoint(): 'v1.0' | 'beta' {
  * lexicographically, so day counts must be converted here ("30" would silently
  * match nothing).
  */
+/** The change window as the picker words it ("30 days", "All time"), and whether it is unbounded. */
+export function getSinceWindow(): { label: string; allTime: boolean } {
+  return { label: sinceSelect.selectedOptions[0]?.text ?? '', allTime: sinceSelect.value === 'all' };
+}
+
 export function getSince(): string {
   const v = sinceSelect.value;
   if (v === 'all') return '2000-01-01';

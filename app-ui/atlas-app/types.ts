@@ -15,7 +15,8 @@ export interface GraphNode {
   hop?: number;
   expanded?: boolean;
   expandedIn?: Set<string>;
-  timeline?: { total: number; events: TimelineEvent[] };
+  // window: the toolbar's change window the timeline was fetched for ("30 days", "All time")
+  timeline?: { total: number; events: TimelineEvent[]; window: string; allTime: boolean };
   x?: number;
   y?: number;
   vx?: number;

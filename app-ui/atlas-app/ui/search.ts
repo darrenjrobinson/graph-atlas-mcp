@@ -21,7 +21,7 @@ function placeResults(el: HTMLElement) {
   el.style.right = `${Math.min(0, box.right - width - FRAME_MARGIN)}px`;
 }
 
-export function initSearch(onPick: (result: SearchResult) => void) {
+export function initSearch(onPick: (result: SearchResult) => void, getEndpoint: () => string) {
   const input = document.getElementById('search-input') as HTMLInputElement;
   const results = document.getElementById('search-results') as HTMLUListElement;
 
@@ -37,7 +37,7 @@ export function initSearch(onPick: (result: SearchResult) => void) {
     timer = setTimeout(async () => {
       lastTerm = term;
       try {
-        const hits = await search(term);
+        const hits = await search(term, getEndpoint());
         if (term !== lastTerm) return; // stale response
         renderResults(results, hits, (r) => {
           results.hidden = true;

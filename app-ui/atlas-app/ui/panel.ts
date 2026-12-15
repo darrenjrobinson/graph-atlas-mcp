@@ -71,7 +71,15 @@ function badge(text: string, danger: boolean): HTMLSpanElement {
  * the node ("group → directoryObject · members, owners"). The canvas shows these only in a
  * pointer tooltip; here they are text that the keyboard and a screen reader can reach.
  */
-export function showPanel(node: GraphNode, { isFocus, relationships = [] }: { isFocus: boolean; relationships?: string[] }) {
+export function showPanel(
+  node: GraphNode,
+  {
+    isFocus,
+    relationships = [],
+    revealHistory = false,
+    historyError,
+  }: { isFocus: boolean; relationships?: string[]; revealHistory?: boolean; historyError?: string },
+) {
   contentEl.innerHTML = '';
 
   const head = document.createElement('div');
@@ -123,11 +131,18 @@ export function showPanel(node: GraphNode, { isFocus, relationships = [] }: { is
   expandBtn.textContent = node.expanded ? 'Re-expand' : 'Expand';
   expandBtn.addEventListener('click', () => actions.onExpand?.(node));
   btns.appendChild(expandBtn);
-  if (node.kind === 'EntityType' && !node.timeline) {
+  if (node.kind === 'EntityType') {
+    // Stays once a timeline is loaded: the change window can be widened in the toolbar, and
+    // this is how the timeline is fetched again for it.
     const historyBtn = document.createElement('button');
     historyBtn.className = 'ghost';
-    historyBtn.textContent = 'History';
-    historyBtn.addEventListener('click', () => actions.onHistory?.(node));
+    historyBtn.textContent = node.timeline ? 'Refresh history' : 'History';
+    historyBtn.addEventListener('click', () => {
+      // the panel is rebuilt when the answer lands, which puts the button back
+      historyBtn.disabled = true;
+      historyBtn.textContent = 'Loading…';
+      actions.onHistory?.(node);
+    });
     btns.appendChild(historyBtn);
   }
   contentEl.appendChild(btns);
@@ -171,17 +186,45 @@ export function showPanel(node: GraphNode, { isFocus, relationships = [] }: { is
     contentEl.appendChild(details);
   }
 
-  if (node.timeline) renderTimeline(node.timeline.events, node.timeline.total);
+  // The answer to History goes where the button is. It used to be reported only in the
+  // status bar, so an empty or failed lookup left the panel exactly as it was.
+  let historyEl: HTMLElement | null = null;
+  if (historyError) {
+    historyEl = document.createElement('p');
+    historyEl.className = 'timeline-note error';
+    historyEl.setAttribute('role', 'alert');
+    historyEl.textContent = `Change history could not be loaded: ${historyError}`;
+    contentEl.appendChild(historyEl);
+  } else if (node.timeline) {
+    historyEl = renderTimeline(node.timeline);
+  }
 
   panelEl.hidden = false;
+  // below a long relationship list the timeline is off-screen; bring it into view when asked for
+  if (revealHistory) historyEl?.scrollIntoView({ block: 'nearest' });
 }
 
-/** Append the change timeline below the fields (fetched lazily via get_node_timeline). */
-export function renderTimeline(events: TimelineEvent[], total: number) {
+/**
+ * Append the change timeline below the fields (fetched lazily via get_node_timeline) and
+ * return its heading. No changes in the window is said in so many words, with the window
+ * named — it is the usual answer for most types, and the way out is a wider window.
+ */
+export function renderTimeline({ events, total, window, allTime }: NonNullable<GraphNode['timeline']>): HTMLElement {
   const heading = document.createElement('div');
   heading.className = 'timeline-heading';
-  heading.textContent = `Change history (${events.length} of ${total})`;
+  heading.textContent = total ? `Change history · ${window} (${events.length} of ${total})` : `Change history · ${window}`;
   contentEl.appendChild(heading);
+
+  if (total === 0) {
+    const note = document.createElement('p');
+    note.className = 'timeline-note';
+    note.setAttribute('role', 'status');
+    note.textContent = allTime
+      ? 'No changes recorded for this type.'
+      : `No changes recorded in the last ${window}. Choose a longer window in the toolbar, then Refresh history.`;
+    contentEl.appendChild(note);
+    return heading;
+  }
 
   const ul = document.createElement('ul');
   ul.className = 'timeline';
@@ -201,4 +244,5 @@ export function renderTimeline(events: TimelineEvent[], total: number) {
     ul.appendChild(li);
   }
   contentEl.appendChild(ul);
+  return heading;
 }

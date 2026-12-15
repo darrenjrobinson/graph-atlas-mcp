@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import type { DatabaseSync, SQLInputValue } from 'node:sqlite';
 import { normalizeSince } from '../schema-graph.js';
-import { ok, fail } from './app-helpers.js';
+import { ok } from './app-helpers.js';
 
 export const name = 'get_node_timeline';
 export const description =
@@ -34,7 +34,12 @@ export function handler(db: DatabaseSync, args: { node_id: string; endpoint?: 'v
 
   const where = conditions.join(' AND ');
   const total = (db.prepare(`SELECT COUNT(*) c FROM changes WHERE ${where}`).get(...params) as { c: number }).c;
-  if (total === 0) return fail(`No recorded changes for "${args.node_id}".`);
+  // No changes is an answer, not a failure: most entity types have none in any given window.
+  // As an error it reached the app as a red line in the status bar and nothing in the panel
+  // the History button sits in, which read as the button doing nothing.
+  if (total === 0) {
+    return ok(`${args.node_id}: no recorded changes${args.since ? ` since ${normalizeSince(args.since)}` : ''}`, { object: args.node_id, total: 0, events: [] });
+  }
 
   const limit = args.limit ?? 20;
   const events = db
