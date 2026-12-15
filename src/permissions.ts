@@ -19,19 +19,42 @@ export interface PermissionContext {
   display_text: string | null;
   admin_consent_required: boolean;
   graph_endpoints: string[];
+  /** Endpoints matching the request (after endpoint_filter) — what offset pages through. */
   graph_endpoints_total_count: number;
+  graph_endpoints_offset: number;
+  graph_endpoints_next_offset: number | null;
   graph_endpoints_truncated: boolean;
+  /** Present only with endpoint_filter: how many endpoints there are before it. */
+  graph_endpoints_unfiltered_count?: number;
+  /** HTTP method -> endpoint count, over every endpoint (before endpoint_filter and paging). */
+  graph_endpoints_by_method: Record<string, number>;
   combined_with: string[] | null;
   grantable_by: string[];
 }
 
-// Broad permissions can list 300+ endpoints (Directory.ReadWrite.All has ~400) — one MCP tool
-// response returning the full list for many permissions at once produced a 417KB payload in
-// testing (get_permission_context for object_name="user", 192 matching permissions), which is
-// almost certainly what caused a real MCP transport disconnect a user hit. Cap per-permission
-// endpoints to a sample with a total count instead of silently dropping the information.
-const MAX_ENDPOINTS_PER_PERMISSION = 10;
+// Broad permissions list hundreds of endpoints (DeviceManagementConfiguration.ReadWrite.All has
+// 1,961, 238KB on its own) — one MCP tool response returning the full list for many permissions
+// at once produced a 417KB payload in testing (get_permission_context for object_name="user",
+// 192 matching permissions), which is almost certainly what caused a real MCP transport
+// disconnect a user hit. So endpoints are paged, never dumped: a short sample per permission
+// when many permissions are listed, a long page when one permission is asked for by name, and
+// in both cases the total, a per-method breakdown and a next_offset to reach the rest.
+const ENDPOINTS_PER_LISTED_PERMISSION = 10;
+const ENDPOINTS_PER_NAMED_PERMISSION = 100;
+const MAX_ENDPOINTS_PER_PAGE = 200;
+// A page is also bounded by size: endpoints average 120 characters, but 200 long ones would
+// by themselves pass the response target (tools/respond.ts), and a single permission is one
+// row that fitRows cannot trim.
+const ENDPOINT_PAGE_BUDGET_CHARS = 18_000;
 const MAX_PERMISSIONS_PER_QUERY = 25;
+
+export interface EndpointPaging {
+  /** Endpoints per permission; the default depends on whether one permission was named. */
+  endpointsLimit?: number;
+  endpointsOffset?: number;
+  /** Case-insensitive substring of "METHOD /path", e.g. "/users" or "POST". */
+  endpointFilter?: string;
+}
 
 function pluralize(name: string): string {
   if (/[sxz]$|[cs]h$/i.test(name)) return `${name}es`;
@@ -46,15 +69,44 @@ function jaccard(a: Set<string>, b: Set<string>): number {
   return union === 0 ? 0 : intersection / union;
 }
 
-function sampleEndpoints(endpoints: string[]): Pick<PermissionContext, 'graph_endpoints' | 'graph_endpoints_total_count' | 'graph_endpoints_truncated'> {
+function pageEndpoints(endpoints: string[], paging: EndpointPaging, defaultLimit: number) {
+  const byMethod: Record<string, number> = {};
+  for (const e of endpoints) {
+    const method = e.slice(0, e.indexOf(' ')) || 'OTHER';
+    byMethod[method] = (byMethod[method] ?? 0) + 1;
+  }
+
+  const needle = paging.endpointFilter?.trim().toLowerCase();
+  const matching = needle ? endpoints.filter((e) => e.toLowerCase().includes(needle)) : endpoints;
+  const limit = Math.min(Math.max(1, paging.endpointsLimit ?? defaultLimit), MAX_ENDPOINTS_PER_PAGE);
+  const offset = Math.min(Math.max(0, paging.endpointsOffset ?? 0), matching.length);
+  const shown: string[] = [];
+  let used = 0;
+  for (const e of matching.slice(offset, offset + limit)) {
+    if (shown.length > 0 && used + e.length > ENDPOINT_PAGE_BUDGET_CHARS) break;
+    shown.push(e);
+    used += e.length;
+  }
+  const next = offset + shown.length;
+
   return {
-    graph_endpoints: endpoints.slice(0, MAX_ENDPOINTS_PER_PERMISSION),
-    graph_endpoints_total_count: endpoints.length,
-    graph_endpoints_truncated: endpoints.length > MAX_ENDPOINTS_PER_PERMISSION,
+    graph_endpoints: shown,
+    graph_endpoints_total_count: matching.length,
+    graph_endpoints_offset: offset,
+    graph_endpoints_next_offset: next < matching.length ? next : null,
+    graph_endpoints_truncated: shown.length < matching.length,
+    ...(needle ? { graph_endpoints_unfiltered_count: endpoints.length } : {}),
+    graph_endpoints_by_method: byMethod,
   };
 }
 
-function toPermissionContext(db: DatabaseSync, row: PermissionRow, endpoints: string[]): PermissionContext {
+function toPermissionContext(
+  db: DatabaseSync,
+  row: PermissionRow,
+  endpoints: string[],
+  paging: EndpointPaging,
+  defaultEndpointsLimit: number,
+): PermissionContext {
   const roleLookupStmt = db.prepare(`
     SELECT r.role_name FROM role_permission_map m
     JOIN roles r ON r.template_id = m.role_template_id
@@ -68,7 +120,7 @@ function toPermissionContext(db: DatabaseSync, row: PermissionRow, endpoints: st
     delegated_identifier: row.delegated_identifier,
     display_text: row.display_text,
     admin_consent_required: Boolean(row.admin_consent_required_app || row.admin_consent_required_delegated),
-    ...sampleEndpoints(endpoints),
+    ...pageEndpoints(endpoints, paging, defaultEndpointsLimit),
     combined_with: row.combined_with ? JSON.parse(row.combined_with) : null,
     grantable_by: (roleLookupStmt.all(row.permission_name) as Array<{ role_name: string }>).map((r) => r.role_name),
   };
@@ -79,19 +131,22 @@ function toPermissionContext(db: DatabaseSync, row: PermissionRow, endpoints: st
  * (PRD §6.5/§6.7). Shared by get_permission_context and get_change_detail so both tools stay
  * consistent — see README known limitations re: the role<->permission heuristic.
  *
- * Results are capped at MAX_PERMISSIONS_PER_QUERY, sorted by resource_count ascending (fewer
- * total resources = more specific to this object) so the narrowest, most relevant permissions
- * survive the cut rather than an arbitrary (e.g. alphabetical) slice burying them behind
- * mega-broad ones like Directory.ReadWrite.All.
+ * Results are paged (MAX_PERMISSIONS_PER_QUERY by default), sorted by resource_count ascending
+ * (fewer total resources = more specific to this object) so the narrowest, most relevant
+ * permissions come first rather than an arbitrary (e.g. alphabetical) slice burying them behind
+ * mega-broad ones like Directory.ReadWrite.All. `offset` reaches the rest.
  */
 export function getPermissionsForObject(
   db: DatabaseSync,
   objectName: string,
-  opts: { permissionName?: string; limit?: number } = {},
+  opts: { permissionName?: string; limit?: number; offset?: number } & EndpointPaging = {},
 ): { permissions: PermissionContext[]; total_matching_count: number } {
   const objectLower = objectName.toLowerCase();
   const objectPlural = pluralize(objectLower);
   const limit = Math.min(opts.limit ?? MAX_PERMISSIONS_PER_QUERY, 50);
+  const offset = Math.max(0, opts.offset ?? 0);
+  // Naming the permission is asking about that one, so its endpoints get the long page.
+  const defaultEndpointsLimit = opts.permissionName ? ENDPOINTS_PER_NAMED_PERMISSION : ENDPOINTS_PER_LISTED_PERMISSION;
 
   const conditions = ['lower(resources) LIKE ?'];
   const params: unknown[] = [`%"${objectLower}"%`];
@@ -109,10 +164,10 @@ export function getPermissionsForObject(
   const withResourceCount = rows.map((row) => ({ row, resourceCount: (JSON.parse(row.resources || '[]') as string[]).length }));
   withResourceCount.sort((a, b) => a.resourceCount - b.resourceCount || a.row.permission_name.localeCompare(b.row.permission_name));
 
-  const permissions = withResourceCount.slice(0, limit).map(({ row }) => {
+  const permissions = withResourceCount.slice(offset, offset + limit).map(({ row }) => {
     const allEndpoints: string[] = JSON.parse(row.graph_endpoints || '[]');
     const filtered = allEndpoints.filter((e) => e.toLowerCase().includes(objectLower) || e.toLowerCase().includes(objectPlural));
-    return toPermissionContext(db, row, filtered.length > 0 ? filtered : allEndpoints);
+    return toPermissionContext(db, row, filtered.length > 0 ? filtered : allEndpoints, opts, defaultEndpointsLimit);
   });
 
   return { permissions, total_matching_count: rows.length };
@@ -139,13 +194,17 @@ export interface RelatedPermission {
  * a fabricated privilege score — the caller should reason over these fields, not treat sort
  * order as a recommendation.
  */
-export function getRelatedPermissions(db: DatabaseSync, permissionName: string): { target: PermissionContext; related: RelatedPermission[] } | null {
+export function getRelatedPermissions(
+  db: DatabaseSync,
+  permissionName: string,
+  paging: EndpointPaging = {},
+): { target: PermissionContext; related: RelatedPermission[] } | null {
   // NOCASE: permissionName comes straight from the get_permission_context tool argument.
   const targetRow = db.prepare('SELECT * FROM permissions WHERE permission_name = ? COLLATE NOCASE').get(permissionName) as
     | PermissionRow
     | undefined;
   if (!targetRow) return null;
-  const target = toPermissionContext(db, targetRow, JSON.parse(targetRow.graph_endpoints || '[]'));
+  const target = toPermissionContext(db, targetRow, JSON.parse(targetRow.graph_endpoints || '[]'), paging, ENDPOINTS_PER_NAMED_PERMISSION);
   const targetResources = new Set<string>(JSON.parse(targetRow.resources ?? '[]'));
 
   const others = db

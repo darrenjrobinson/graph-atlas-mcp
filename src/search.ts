@@ -1,5 +1,10 @@
 import type { DatabaseSync, SQLInputValue } from 'node:sqlite';
+import { CHANGE_SUMMARY_COLUMNS } from './change-rows.js';
 
+/**
+ * A search hit: the summary columns of a change (see change-rows.ts). raw_diff is deliberately
+ * absent — it is up to 50KB a row, and get_change_detail is where it is served.
+ */
 export interface ChangeRow {
   id: number;
   detected_at: string;
@@ -14,10 +19,13 @@ export interface ChangeRow {
   old_type: string | null;
   new_type: string | null;
   description: string | null;
-  raw_diff: string | null;
+  raw_diff_chars: number | null;
   snapshot_date: string;
   source: string;
 }
+
+// The tool caps limit at 50 and offset at 200; a page deep into the results needs both fetched.
+const MAX_FETCH = 251;
 
 const STOPWORDS = new Set(['the', 'a', 'an', 'to', 'for', 'of', 'in', 'on', 'and', 'or', 'has', 'have', 'been', 'is', 'are']);
 
@@ -45,13 +53,13 @@ export function keywordSearch(
   const terms = tokenize(query);
   if (terms.length === 0) return [];
 
-  const limit = Math.min(opts.limit ?? 10, 50);
+  const limit = Math.min(opts.limit ?? 10, MAX_FETCH);
   const conditions = terms.map(() => `searchable LIKE ?`).join(' OR ');
   const params: SQLInputValue[] = terms.map((t) => `%${t}%`);
 
   let sql = `
     SELECT * FROM (
-      SELECT *, lower(
+      SELECT ${CHANGE_SUMMARY_COLUMNS}, lower(
         coalesce(object_type,'') || ' ' || coalesce(object_name,'') || ' ' || coalesce(property_name,'') || ' ' ||
         coalesce(change_kind,'') || ' ' || coalesce(description,'') || ' ' ||
         coalesce(old_value,'') || ' ' || coalesce(new_value,'')
@@ -74,7 +82,8 @@ export function keywordSearch(
     return { ...rest, score: distinctHits * 10 + totalHits };
   });
 
-  scored.sort((a, b) => b.score - a.score || b.detected_at.localeCompare(a.detected_at));
+  // id last: a stable order is what makes paging by offset safe.
+  scored.sort((a, b) => b.score - a.score || b.detected_at.localeCompare(a.detected_at) || b.id - a.id);
   return scored.slice(0, limit);
 }
 
@@ -111,7 +120,7 @@ export function semanticSearch(
   queryEmbedding: Float32Array,
   opts: { endpoint?: string; limit?: number } = {},
 ): Array<ChangeRow & { score: number }> {
-  const limit = Math.min(opts.limit ?? 10, 50);
+  const limit = Math.min(opts.limit ?? 10, MAX_FETCH);
   // Over-fetch before the endpoint filter so filtering doesn't starve the KNN result set.
   const k = opts.endpoint ? limit * 4 : limit;
   const vecBuffer = Buffer.from(queryEmbedding.buffer, queryEmbedding.byteOffset, queryEmbedding.byteLength);
@@ -126,7 +135,7 @@ export function semanticSearch(
     const rowsById = new Map<number, ChangeRow>();
     const ids = neighbors.map((n) => n.rowid);
     const placeholders = ids.map(() => '?').join(',');
-    const rows = db.prepare(`SELECT * FROM changes WHERE id IN (${placeholders})`).all(...ids) as unknown as ChangeRow[];
+    const rows = db.prepare(`SELECT ${CHANGE_SUMMARY_COLUMNS} FROM changes WHERE id IN (${placeholders})`).all(...ids) as unknown as ChangeRow[];
     for (const row of rows) rowsById.set(row.id, row);
 
     const results = neighbors
@@ -171,29 +180,38 @@ function reciprocalRankFusion(
     .map(({ row, score }) => ({ ...row, score }));
 }
 
+/**
+ * One page of search results. Each ranked list is fetched one row past the page, so has_more
+ * is known without a second query; `offset` then slices the fused ranking.
+ */
 export async function hybridSearch(
   db: DatabaseSync,
   query: string,
-  opts: { endpoint?: string; limit?: number; mode?: 'hybrid' | 'semantic' | 'keyword' } = {},
-): Promise<{ mode: 'hybrid' | 'semantic' | 'keyword'; results: Array<ChangeRow & { score: number }> }> {
+  opts: { endpoint?: string; limit?: number; offset?: number; mode?: 'hybrid' | 'semantic' | 'keyword' } = {},
+): Promise<{ mode: 'hybrid' | 'semantic' | 'keyword'; results: Array<ChangeRow & { score: number }>; has_more: boolean }> {
   const limit = opts.limit ?? 10;
+  const offset = opts.offset ?? 0;
+  const fetch = offset + limit + 1;
+  const fetchOpts = { endpoint: opts.endpoint, limit: fetch };
   const requestedMode = opts.mode ?? 'hybrid';
 
-  if (requestedMode === 'keyword') {
-    return { mode: 'keyword', results: keywordSearch(db, query, opts) };
-  }
+  const pageOf = (mode: 'hybrid' | 'semantic' | 'keyword', ranked: Array<ChangeRow & { score: number }>) => ({
+    mode,
+    results: ranked.slice(offset, offset + limit),
+    has_more: ranked.length > offset + limit,
+  });
+
+  if (requestedMode === 'keyword') return pageOf('keyword', keywordSearch(db, query, fetchOpts));
 
   const queryEmbedding = await embedQuery(query);
   if (!queryEmbedding) {
     // No OpenAI key (or the call failed) — degrade to keyword-only, same as PRD §7.5 requires.
-    return { mode: 'keyword', results: keywordSearch(db, query, opts) };
+    return pageOf('keyword', keywordSearch(db, query, fetchOpts));
   }
 
-  const semanticResults = semanticSearch(db, queryEmbedding, opts);
-  if (requestedMode === 'semantic') {
-    return { mode: 'semantic', results: semanticResults.slice(0, limit) };
-  }
+  const semanticResults = semanticSearch(db, queryEmbedding, fetchOpts);
+  if (requestedMode === 'semantic') return pageOf('semantic', semanticResults);
 
-  const keywordResults = keywordSearch(db, query, opts);
-  return { mode: 'hybrid', results: reciprocalRankFusion([keywordResults, semanticResults], limit) };
+  const keywordResults = keywordSearch(db, query, fetchOpts);
+  return pageOf('hybrid', reciprocalRankFusion([keywordResults, semanticResults], fetch));
 }

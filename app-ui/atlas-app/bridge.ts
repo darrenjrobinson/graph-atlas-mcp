@@ -28,6 +28,11 @@ function parseFencedDelta(text: string | undefined): Record<string, unknown> | n
     if (Array.isArray(parsed.nodes)) {
       parsed.nodes = parsed.nodes.map(({ id, kind, label, ...data }: Record<string, unknown>) => ({ id, kind, label, data }));
     }
+    // The text block leaves edge ids out (each is its other four fields joined), but the
+    // store keys edges by id — without one, every edge after the first was dropped.
+    if (Array.isArray(parsed.edges)) {
+      parsed.edges = parsed.edges.map((e: Record<string, unknown>) => ({ id: `${e.source}|${e.kind}|${e.target}|${e.label}`, ...e }));
+    }
     return parsed;
   } catch {
     return null;

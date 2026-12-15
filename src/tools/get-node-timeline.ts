@@ -15,6 +15,8 @@ export const inputSchema = z.object({
   limit: z.number().int().min(1).max(50).default(20),
 });
 
+const DESCRIPTION_CLIP_CHARS = 400;
+
 export function handler(db: DatabaseSync, args: { node_id: string; endpoint?: 'v1.0' | 'beta'; since?: string; limit?: number }) {
   // object_name casing differs across sources (CSDL camelCase vs lowercase URL slugs) — match
   // case-insensitively, same as get_object_history.
@@ -47,6 +49,12 @@ export function handler(db: DatabaseSync, args: { node_id: string; endpoint?: 'v
     property_name: string | null;
     description: string | null;
   }>;
+
+  // Backfilled changelog prose runs to 4,000+ characters an event — 50 of those is 200KB into
+  // a side panel that shows a line each.
+  for (const ev of events) {
+    if (ev.description && ev.description.length > DESCRIPTION_CLIP_CHARS) ev.description = `${ev.description.slice(0, DESCRIPTION_CLIP_CHARS)}…`;
+  }
 
   return ok(`${args.node_id}: ${total} change(s), returning ${events.length}`, { object: args.node_id, total, events });
 }

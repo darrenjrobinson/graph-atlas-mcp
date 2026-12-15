@@ -1,0 +1,467 @@
+// No tool may return more than RESPONSE_CEILING_CHARS, whatever is in the database, and a
+// trimmed list must still be reachable in full. Both have failed before: get_permission_context
+// dropped an MCP transport at 417KB, and once the seed rows' raw_diff filled in,
+// get_object_history, search_changes and get_change_detail reached 1.8MB each
+// (src/tools/respond.ts). The fixture is built to be worse than the real data on every axis
+// that produced those: many changes to one object on one day, each carrying two full copies of
+// a large enum's CSDL; a permission with 2,000 endpoints; an object 200 permissions touch.
+//
+// Runs against the built dist/ (pretest runs tsc) with an in-memory database. The schema-graph
+// cases read the committed snapshots/, as the server does.
+
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { DatabaseSync } from 'node:sqlite';
+import { SCHEMA_SQL } from '../scripts/schema.js';
+import { RESPONSE_CEILING_CHARS, RESPONSE_TARGET_CHARS, fitRows, guard, page, resultChars } from '../dist/tools/respond.js';
+import { childElements, elementDiff, rawWindow, toSummary } from '../dist/change-rows.js';
+import { deltaResult } from '../dist/tools/app-helpers.js';
+import * as getRecentChanges from '../dist/tools/get-recent-changes.js';
+import * as getObjectHistory from '../dist/tools/get-object-history.js';
+import * as searchChanges from '../dist/tools/search-changes.js';
+import * as getChangeDetail from '../dist/tools/get-change-detail.js';
+import * as getPermissionContext from '../dist/tools/get-permission-context.js';
+import * as getSnapshotSummary from '../dist/tools/get-snapshot-summary.js';
+import * as getNodeTimeline from '../dist/tools/get-node-timeline.js';
+import * as schemaChangeReport from '../dist/tools/schema-change-report.js';
+import * as visualizeSchemaGraph from '../dist/tools/visualize-schema-graph.js';
+import * as expandSchemaNode from '../dist/tools/expand-schema-node.js';
+import * as searchSchemaObjects from '../dist/tools/search-schema-objects.js';
+
+// ---------- fixture ----------
+
+const HOT_OBJECT = 'security.auditLogRecordType';
+const HOT_DATE = '2026-10-09';
+const HOT_CHANGES = 120;
+const OTHER_CHANGES = 320;
+const USER_PERMISSIONS = 200;
+const BIG_PERMISSION = 'Big.ReadWrite.All';
+const BIG_ENDPOINTS = 2000;
+
+const member = (name, value) => `<Member Name="${name}" Value="${value}" />`;
+const enumXml = (members) => `<EnumType Name="auditLogRecordType" xmlns="http://docs.oasis-open.org/odata/ns/edm">${members.join('')}</EnumType>`;
+// ~470 members, ~24KB a copy: the size of the real security.auditLogRecordType.
+const BASE_MEMBERS = Array.from({ length: 470 }, (_, i) => member(`RecordTypeNumber${i}WithALongName`, i));
+
+/** raw_diff for hot change i: one member added, one removed, everything else unchanged. */
+function hotRawDiff(i) {
+  const previous = enumXml([...BASE_MEMBERS, member(`Removed_${i}`, 900 + i)]);
+  const current = enumXml([...BASE_MEMBERS, member(`Added_${i}`, 900 + i)]);
+  return JSON.stringify({ current, previous });
+}
+
+function buildDb() {
+  const db = new DatabaseSync(':memory:');
+  db.exec(SCHEMA_SQL);
+
+  const insertChange = db.prepare(
+    `INSERT INTO changes (detected_at, endpoint, object_type, object_name, property_name, change_kind, change_target,
+       old_value, new_value, description, raw_diff, snapshot_date, source)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  );
+
+  db.exec('BEGIN');
+  // Every hot change shares one detected_at, so only the id tie-break keeps pages from overlapping.
+  for (let i = 0; i < HOT_CHANGES; i++) {
+    insertChange.run(
+      `${HOT_DATE}T02:00:00Z`, 'beta', 'EnumType', HOT_OBJECT, `members[Added_${i}]`, i % 2 ? 'added' : 'removed', 'enum_value',
+      'o'.repeat(800), 'n'.repeat(800), `changed members[Added_${i}] on ${HOT_OBJECT} (EnumType)`, hotRawDiff(i), HOT_DATE, 'seed-entra-ms',
+    );
+  }
+  // Backfill-style rows: no diff, changelog prose for a description.
+  for (let i = 0; i < OTHER_CHANGES; i++) {
+    const day = String((i % 28) + 1).padStart(2, '0');
+    insertChange.run(
+      `2026-11-${day}T02:00:00Z`, i % 2 ? 'v1.0' : 'beta', 'EntityType', `thing${i % 40}`, `prop${i}`, 'added', 'property',
+      null, '"Edm.String"', `Added the prop${i} property. ${'Changelog prose. '.repeat(i % 5 === 0 ? 260 : 4)}`, null, `2026-11-${day}`,
+      i % 5 === 0 ? 'backfill-graph-changelog' : 'self',
+    );
+  }
+  // A type added whole (no previous), a diff that isn't the expected JSON, and a user change.
+  insertChange.run('2026-12-01T02:00:00Z', 'beta', 'EntityType', 'brandNewType', null, 'added', 'type', null, null, 'added brandNewType',
+    JSON.stringify({ current: `<EntityType Name="brandNewType">${'<Property Name="p" Type="Edm.String" />'.repeat(600)}</EntityType>`, previous: null }),
+    '2026-12-01', 'seed-entra-ms');
+  insertChange.run('2026-12-01T02:00:00Z', 'beta', 'EntityType', 'oddType', null, 'modified', 'type', null, null, 'modified oddType',
+    'not json at all '.repeat(3000), '2026-12-01', 'seed-entra-ms');
+  insertChange.run('2026-12-02T02:00:00Z', 'v1.0', 'EntityType', 'user', 'newProp', 'added', 'property', null, '"Edm.String"', 'added newProp on user', null,
+    '2026-12-02', 'self');
+  db.exec('COMMIT');
+
+  const insertPermission = db.prepare(
+    `INSERT INTO permissions (permission_name, app_identifier, delegated_identifier, display_text, description_app,
+       admin_consent_required_app, admin_consent_required_delegated, graph_endpoints, resources, collected_at)
+     VALUES (?, ?, ?, ?, ?, 1, 0, ?, ?, '2026-10-22')`,
+  );
+  const guid = (i) => `00000000-0000-0000-0000-${String(i).padStart(12, '0')}`;
+  db.exec('BEGIN');
+  for (let i = 0; i < USER_PERMISSIONS; i++) {
+    const endpoints = Array.from({ length: 30 }, (_, e) => `${e % 3 ? 'GET' : 'PATCH'} /users/{id}/segment${i}/navigationProperty${e}/andALongerTail`);
+    const resources = ['user', ...Array.from({ length: i % 20 }, (_, r) => `resource${i}x${r}`)];
+    insertPermission.run(`User.Perm${i}.All`, guid(i), guid(1000 + i), `Read and write the user's segment ${i} `.repeat(4), 'Allows the app to do things.',
+      JSON.stringify(endpoints), JSON.stringify(resources));
+  }
+  const bigEndpoints = Array.from({ length: BIG_ENDPOINTS }, (_, e) =>
+    `${['GET', 'POST', 'PATCH', 'DELETE'][e % 4]} /deviceManagement/configurationPolicies/{id}/settings/{id}/children${e}/withAVeryLongPathSegmentToPadTheLength`);
+  insertPermission.run(BIG_PERMISSION, guid(5000), guid(5001), 'Read and write everything', 'Allows the app to do everything.',
+    JSON.stringify(bigEndpoints), JSON.stringify(['user', ...Array.from({ length: 300 }, (_, r) => `bigResource${r}`)]));
+  db.exec('COMMIT');
+
+  const insertRole = db.prepare(`INSERT INTO roles (role_name, template_id, description, is_privileged, actions, collected_at) VALUES (?, ?, ?, ?, ?, '2026-10-22')`);
+  const insertMap = db.prepare(`INSERT INTO role_permission_map (role_template_id, permission_name, grant_type) VALUES (?, ?, 'app')`);
+  for (let r = 0; r < 20; r++) {
+    insertRole.run(`Role Number ${r} Administrator`, `role-${r}`, 'Can manage a great many things. '.repeat(12), r % 2, JSON.stringify(['microsoft.directory/users/create']));
+    insertMap.run(`role-${r}`, BIG_PERMISSION);
+    for (let i = 0; i < USER_PERMISSIONS; i += 7) insertMap.run(`role-${r}`, `User.Perm${i}.All`);
+  }
+
+  const insertSnapshot = db.prepare(
+    `INSERT INTO snapshots (snapshot_date, endpoint, csdl_hash, entity_count, property_count, enum_count, csdl_size_bytes, change_count) VALUES (?, ?, 'h', 1, 1, 1, 1, 1)`,
+  );
+  for (let d = 1; d <= 28; d++) for (const ep of ['v1.0', 'beta']) insertSnapshot.run(`2026-11-${String(d).padStart(2, '0')}`, ep);
+
+  return db;
+}
+
+const db = buildDb();
+const hotIds = db.prepare('SELECT id FROM changes WHERE object_name = ? ORDER BY id').all(HOT_OBJECT).map((r) => r.id);
+const idOf = (objectName) => db.prepare('SELECT id FROM changes WHERE object_name = ?').get(objectName).id;
+const json = (result) => JSON.parse(result.content[0].text);
+
+/** Follow next_offset to the end. `call` takes an offset and returns { rows, next }. */
+async function pageThrough(call) {
+  const all = [];
+  let offset = 0;
+  for (let pages = 0; offset !== null; pages++) {
+    assert.ok(pages < 500, 'paging did not terminate');
+    const { rows, next } = await call(offset);
+    assert.ok(rows.length > 0, `page at offset ${offset} is empty`);
+    all.push(...rows);
+    if (next !== null) assert.equal(next, offset + rows.length, 'next_offset continues from this page');
+    offset = next;
+  }
+  return all;
+}
+
+// ---------- the ceiling ----------
+
+const WORST_CASES = [
+  [getObjectHistory, { object_name: HOT_OBJECT }],
+  [getObjectHistory, { object_name: HOT_OBJECT, limit: 200, order: 'desc' }],
+  [getRecentChanges, { since: '2020-01-01', limit: 200 }],
+  [getRecentChanges, { since: '2020-01-01', limit: 200, source: 'backfill-graph-changelog' }],
+  [getRecentChanges, { since: '2020-01-01', limit: 200, object_name: HOT_OBJECT }],
+  [searchChanges, { query: 'audit log record type members', mode: 'keyword', limit: 50 }],
+  [searchChanges, { query: 'changelog prose property', mode: 'keyword', limit: 50, offset: 200 }],
+  [getChangeDetail, { change_id: hotIds[0] }],
+  [getChangeDetail, { change_id: hotIds[0], raw_diff: 'full' }],
+  [getChangeDetail, { change_id: hotIds[0], raw_diff: 'none', related_offset: 100 }],
+  [getChangeDetail, { change_id: idOf('brandNewType') }],
+  [getChangeDetail, { change_id: idOf('oddType') }],
+  [getChangeDetail, { change_id: idOf('user') }],
+  [getPermissionContext, { object_name: 'user', limit: 50 }],
+  [getPermissionContext, { object_name: 'user', limit: 50, endpoints_limit: 200 }],
+  [getPermissionContext, { object_name: 'user', permission_name: BIG_PERMISSION, endpoints_limit: 200 }],
+  [getPermissionContext, { permission_name: BIG_PERMISSION }],
+  [getPermissionContext, { permission_name: BIG_PERMISSION, endpoints_limit: 200 }],
+  [getSnapshotSummary, {}],
+  [getNodeTimeline, { node_id: 'thing0', limit: 50 }],
+  [getNodeTimeline, { node_id: HOT_OBJECT, limit: 50 }],
+  [schemaChangeReport, {}],
+  [schemaChangeReport, { limit: 100 }],
+  [schemaChangeReport, { limit: 100, endpoint: 'beta' }],
+  [schemaChangeReport, { limit: 100, object_name: 'directoryObject', endpoint: 'beta' }],
+  [schemaChangeReport, { view: 'role', limit: 100 }],
+  [schemaChangeReport, { view: 'permission', limit: 100 }],
+  [schemaChangeReport, { view: 'role', object_name: 'Role Number 1 Administrator' }],
+  [visualizeSchemaGraph, {}],
+  [visualizeSchemaGraph, { view: 'role' }],
+  [visualizeSchemaGraph, { view: 'permission', focus_object: BIG_PERMISSION }],
+  // The densest neighbourhoods in the committed schema.
+  ...['user', 'group', 'directoryObject', 'deviceManagement', 'entity'].flatMap((node_id) => [
+    [visualizeSchemaGraph, { focus_object: node_id }],
+    [expandSchemaNode, { node_id, kind: 'EntityType', endpoint: 'beta' }],
+  ]),
+  [expandSchemaNode, { node_id: 'user', kind: 'EntityType', view: 'role' }],
+  [expandSchemaNode, { node_id: 'user', kind: 'EntityType', view: 'permission' }],
+  [expandSchemaNode, { node_id: BIG_PERMISSION, kind: 'Permission' }],
+  [expandSchemaNode, { node_id: 'Role Number 1 Administrator', kind: 'Role' }],
+  [searchSchemaObjects, { query: 'us', limit: 25 }],
+];
+
+test('every tool stays under the response ceiling on its worst case', async () => {
+  for (const [tool, args] of WORST_CASES) {
+    const result = await tool.handler(db, args);
+    const label = `${tool.name} ${JSON.stringify(args)}`;
+    assert.ok(!result.isError, `${label} failed: ${result.content[0].text}`);
+    const chars = resultChars(result);
+    assert.ok(chars <= RESPONSE_CEILING_CHARS, `${label} is ${chars} chars, ceiling ${RESPONSE_CEILING_CHARS}`);
+    assert.equal(guard(tool.name, result), result, `${label} passes the guard untouched`);
+  }
+});
+
+test('the list tools fit the response target, not just the ceiling', async () => {
+  for (const [tool, args] of WORST_CASES.filter(([t]) => [getObjectHistory, getRecentChanges, searchChanges, getChangeDetail, getPermissionContext, schemaChangeReport].includes(t))) {
+    const result = await tool.handler(db, args);
+    // A raw window is escaped a second time inside the response, so it alone may pass the target.
+    if (args.raw_diff === 'full') continue;
+    assert.ok(resultChars(result) <= RESPONSE_TARGET_CHARS, `${tool.name} ${JSON.stringify(args)} is ${resultChars(result)} chars`);
+    assert.doesNotThrow(() => json(result), `${tool.name} returns one JSON document`);
+  }
+});
+
+test('list rows never carry raw_diff, only its length', async () => {
+  const history = json(getObjectHistory.handler(db, { object_name: HOT_OBJECT }));
+  const recent = json(getRecentChanges.handler(db, { since: '2020-01-01', object_name: HOT_OBJECT }));
+  const found = json(await searchChanges.handler(db, { query: 'auditLogRecordType', mode: 'keyword' }));
+  const detail = json(getChangeDetail.handler(db, { change_id: hotIds[0] }));
+  for (const row of [...history.history, ...recent.results, ...found.results, ...detail.related_changes]) {
+    assert.ok(!('raw_diff' in row), 'no raw_diff on a list row');
+    assert.ok(row.raw_diff_chars > 40_000, 'raw_diff_chars says a diff exists and how large');
+    assert.equal(row.old_value.length, 301, 'long values are clipped');
+    assert.equal(row.old_value_truncated, true);
+  }
+});
+
+// ---------- nothing is lost to the trimming ----------
+
+test('get_object_history pages through every change exactly once, in order', async () => {
+  const first = json(getObjectHistory.handler(db, { object_name: HOT_OBJECT }));
+  assert.equal(first.total_count, HOT_CHANGES);
+  assert.ok(first.returned < HOT_CHANGES && first.next_offset === first.returned);
+  assert.deepEqual(Object.values(first.overview.by_change_kind).reduce((a, b) => a + b, 0), HOT_CHANGES, 'the overview covers the whole history');
+  assert.equal(first.overview.first_date, HOT_DATE);
+
+  for (const order of ['asc', 'desc']) {
+    const rows = await pageThrough((offset) => {
+      const p = json(getObjectHistory.handler(db, { object_name: HOT_OBJECT, order, limit: 200, offset }));
+      return { rows: p.history, next: p.next_offset };
+    });
+    assert.deepEqual(rows.map((r) => r.id), order === 'asc' ? hotIds : [...hotIds].reverse());
+  }
+});
+
+test('get_recent_changes pages through every change exactly once', async () => {
+  const total = db.prepare('SELECT COUNT(*) AS c FROM changes').get().c;
+  const rows = await pageThrough((offset) => {
+    const p = json(getRecentChanges.handler(db, { since: '2020-01-01', limit: 200, offset }));
+    assert.equal(p.total_count, total);
+    return { rows: p.results, next: p.next_offset };
+  });
+  assert.equal(rows.length, total);
+  assert.equal(new Set(rows.map((r) => r.id)).size, total);
+
+  const firstPage = json(getRecentChanges.handler(db, { since: '2020-01-01', limit: 200 }));
+  assert.ok(firstPage.returned < 200, 'a 200-row page of long rows is trimmed to fit');
+  assert.ok(firstPage.overview.top_objects.some((o) => o.object_name === HOT_OBJECT && o.changes === HOT_CHANGES));
+
+  const whole = json(getRecentChanges.handler(db, { since: '2026-12-02' }));
+  assert.deepEqual([whole.total_count, whole.returned, whole.next_offset], [1, 1, null]);
+  assert.ok(!('overview' in whole), 'no overview when the page is the whole result');
+});
+
+test('search_changes pages without repeating a result', async () => {
+  const rows = await pageThrough(async (offset) => {
+    const p = json(await searchChanges.handler(db, { query: 'auditLogRecordType', mode: 'keyword', limit: 50, offset }));
+    return { rows: p.results, next: p.next_offset };
+  });
+  assert.deepEqual(rows.map((r) => r.id).sort((a, b) => a - b), hotIds);
+});
+
+test('get_change_detail pages through its related changes', async () => {
+  const rows = await pageThrough((offset) => {
+    const p = json(getChangeDetail.handler(db, { change_id: hotIds[0], raw_diff: 'none', related_offset: offset }));
+    assert.equal(p.related.total_count, HOT_CHANGES - 1);
+    return { rows: p.related_changes, next: p.related.next_offset };
+  });
+  assert.deepEqual(rows.map((r) => r.id), hotIds.slice(1));
+});
+
+test('get_permission_context pages through every permission touching an object', async () => {
+  const rows = await pageThrough((offset) => {
+    const p = json(getPermissionContext.handler(db, { object_name: 'user', limit: 50, offset }));
+    assert.equal(p.total_count, USER_PERMISSIONS + 1);
+    return { rows: p.permissions, next: p.next_offset };
+  });
+  assert.equal(new Set(rows.map((r) => r.permission_name)).size, USER_PERMISSIONS + 1);
+  assert.equal(rows.at(-1).permission_name, BIG_PERMISSION, 'narrowest first: the broadest permission is last');
+  assert.equal(rows[0].graph_endpoints.length, 10, 'a short sample of endpoints per listed permission');
+  assert.equal(rows[0].graph_endpoints_total_count, 30);
+});
+
+// ---------- one permission's endpoints ----------
+
+test("a named permission's endpoints page through to all of them", async () => {
+  const first = json(getPermissionContext.handler(db, { permission_name: BIG_PERMISSION })).target;
+  assert.equal(first.graph_endpoints.length, 100, 'naming the permission gets the long page');
+  assert.equal(first.graph_endpoints_total_count, BIG_ENDPOINTS);
+  assert.deepEqual(first.graph_endpoints_by_method, { GET: 500, POST: 500, PATCH: 500, DELETE: 500 });
+  assert.equal(first.grantable_by.length, 20);
+
+  const endpoints = await pageThrough((offset) => {
+    const p = json(getPermissionContext.handler(db, { permission_name: BIG_PERMISSION, endpoints_limit: 200, endpoints_offset: offset }));
+    assert.ok(offset === 0 ? Array.isArray(p.related) : !('related' in p), 'alternatives come with the first page only');
+    return { rows: p.target.graph_endpoints, next: p.target.graph_endpoints_next_offset };
+  });
+  assert.equal(endpoints.length, BIG_ENDPOINTS);
+  assert.equal(new Set(endpoints).size, BIG_ENDPOINTS);
+});
+
+test('endpoint_filter narrows the endpoints and says what it narrowed from', () => {
+  const posts = json(getPermissionContext.handler(db, { permission_name: BIG_PERMISSION, endpoint_filter: 'post ' })).target;
+  assert.equal(posts.graph_endpoints_total_count, 500);
+  assert.equal(posts.graph_endpoints_unfiltered_count, BIG_ENDPOINTS);
+  assert.ok(posts.graph_endpoints.every((e) => e.startsWith('POST ')));
+
+  const one = json(getPermissionContext.handler(db, { permission_name: BIG_PERMISSION, endpoint_filter: '/children1999/' })).target;
+  assert.deepEqual([one.graph_endpoints.length, one.graph_endpoints_next_offset, one.graph_endpoints_truncated], [1, null, false]);
+});
+
+// ---------- diffs ----------
+
+test('get_change_detail returns the CSDL as a diff by default', () => {
+  const detail = json(getChangeDetail.handler(db, { change_id: hotIds[7] }));
+  assert.equal(detail.diff.kind, 'element_diff');
+  assert.deepEqual(detail.diff.added, [member('Added_7', 907)]);
+  assert.deepEqual(detail.diff.removed, [member('Removed_7', 907)]);
+  assert.equal(detail.diff.unchanged_count, BASE_MEMBERS.length);
+  assert.equal(detail.change.old_value.length, 800, 'the record itself is not clipped');
+  assert.ok(Array.isArray(detail.permission_context));
+});
+
+test('raw_diff="full" windows reassemble to the stored text exactly', () => {
+  const stored = db.prepare('SELECT raw_diff FROM changes WHERE id = ?').get(hotIds[7]).raw_diff;
+  const windows = [];
+  for (let offset = 0; offset !== null; ) {
+    const p = json(getChangeDetail.handler(db, { change_id: hotIds[7], raw_diff: 'full', raw_offset: offset }));
+    assert.equal(p.raw.total_chars, stored.length);
+    assert.equal(p.raw.offset, offset);
+    assert.ok(p.raw.text.length > 0 && p.raw.text.length <= 20_000);
+    assert.ok(!('related_changes' in p), 'a raw window is not padded with the rest of the detail');
+    windows.push(p.raw.text);
+    offset = p.raw.next_offset;
+  }
+  assert.ok(windows.length > 1);
+  assert.equal(windows.join(''), stored);
+});
+
+test('a type added whole, an unparseable diff and a change with no diff are all served', () => {
+  const added = json(getChangeDetail.handler(db, { change_id: idOf('brandNewType') }));
+  assert.equal(added.diff.kind, 'added_whole');
+  assert.ok(added.diff.xml.startsWith('<EntityType Name="brandNewType">'));
+  assert.equal(added.diff.truncated, true);
+  assert.ok(added.diff.xml_total_chars > added.diff.xml.length);
+
+  const odd = json(getChangeDetail.handler(db, { change_id: idOf('oddType') }));
+  assert.equal(odd.diff.kind, 'unparsed');
+
+  const plain = json(getChangeDetail.handler(db, { change_id: idOf('user') }));
+  assert.ok(!('diff' in plain));
+  assert.equal(json(getChangeDetail.handler(db, { change_id: idOf('user'), raw_diff: 'full' })).raw, null);
+  assert.equal(getChangeDetail.handler(db, { change_id: 999_999 }).isError, true);
+});
+
+test('elementDiff compares direct children, nested content and the root tag', () => {
+  const previous =
+    '<EntityType Name="group" BaseType="graph.directoryObject">' +
+    '<Key><PropertyRef Name="id" /></Key>' +
+    '<Property Name="displayName" Type="Edm.String" />' +
+    '<Property Name="note" Type="Edm.String"><Annotation Term="Core.Description" String="a > b" /></Property>' +
+    '<NavigationProperty Name="members" Type="Collection(graph.directoryObject)" />' +
+    '</EntityType>';
+  const current =
+    '<EntityType Name="group" BaseType="graph.directoryObject" OpenType="true">' +
+    '<Key><PropertyRef Name="id" /></Key>' +
+    '<Property Name="displayName" Type="Edm.String" Nullable="false" />' +
+    '<Property Name="note" Type="Edm.String"><Annotation Term="Core.Description" String="a > b" /></Property>' +
+    '<NavigationProperty Name="owners" Type="Collection(graph.directoryObject)" />' +
+    '</EntityType>';
+
+  assert.equal(childElements(previous).children.length, 4, 'a nested element and a quoted ">" do not split a child');
+  const diff = elementDiff(previous, current);
+  assert.deepEqual(diff.added, ['<Property Name="displayName" Type="Edm.String" Nullable="false" />', '<NavigationProperty Name="owners" Type="Collection(graph.directoryObject)" />']);
+  assert.deepEqual(diff.removed, ['<Property Name="displayName" Type="Edm.String" />', '<NavigationProperty Name="members" Type="Collection(graph.directoryObject)" />']);
+  assert.equal(diff.unchanged_count, 2);
+  assert.equal(diff.root_current, '<EntityType Name="group" BaseType="graph.directoryObject" OpenType="true">');
+
+  const same = elementDiff(previous, previous);
+  assert.deepEqual([same.added, same.removed, 'root_current' in same], [[], [], false]);
+});
+
+test('a diff too large to return is cut with its true counts kept', () => {
+  const big = (prefix) => `<EnumType Name="e">${Array.from({ length: 400 }, (_, i) => member(`${prefix}MemberWithALongName${i}`, i)).join('')}</EnumType>`;
+  const diff = elementDiff(big('Old'), big('New'));
+  assert.equal(diff.truncated, true);
+  assert.deepEqual([diff.added_count, diff.removed_count], [400, 400]);
+  assert.ok(diff.added.length > 0 && diff.removed.length > 0, 'both sides are represented');
+  assert.ok(JSON.stringify(diff).length < RESPONSE_TARGET_CHARS);
+});
+
+// ---------- the shared pieces ----------
+
+test('page() and rawWindow() end with a null next_offset', () => {
+  assert.deepEqual(page(120, 0, 50), { total_count: 120, returned: 50, offset: 0, next_offset: 50 });
+  assert.deepEqual(page(120, 100, 20), { total_count: 120, returned: 20, offset: 100, next_offset: null });
+  assert.deepEqual(rawWindow('abcdef', 4, 4), { text: 'ef', total_chars: 6, offset: 4, next_offset: null });
+  assert.deepEqual(rawWindow('abcdef', 99, 4), { text: '', total_chars: 6, offset: 6, next_offset: null });
+});
+
+test('fitRows trims whole rows and reports what it kept', () => {
+  const rows = Array.from({ length: 100 }, (_, i) => ({ i, pad: 'x'.repeat(500) }));
+  const { payload, kept } = fitRows(rows, (k) => ({ ...page(rows.length, 0, k.length), rows: k }), 10_000);
+  assert.ok(kept > 1 && kept < 100);
+  assert.ok(JSON.stringify(payload).length <= 10_000);
+  assert.deepEqual([payload.returned, payload.next_offset, payload.rows.length], [kept, kept, kept]);
+
+  assert.equal(fitRows(rows, (k) => k, 1_000_000).kept, 100, 'nothing is trimmed when it fits');
+  assert.equal(fitRows([{ pad: 'x'.repeat(50_000) }], (k) => k, 10_000).kept, 1, 'one row is always returned');
+});
+
+test('toSummary drops nulls and clips only when asked to', () => {
+  const row = { id: 1, snapshot_date: '2026-12-01', detected_at: 'x', endpoint: 'beta', old_value: null, new_value: 'v'.repeat(400), raw_diff_chars: 0, description: 'd' };
+  assert.deepEqual(Object.keys(toSummary(row)), ['id', 'snapshot_date', 'endpoint', 'new_value', 'new_value_truncated', 'description']);
+  assert.equal(toSummary(row, { full: true }).new_value.length, 400);
+});
+
+test('guard() withholds an oversized result and says how to narrow it', (t) => {
+  t.mock.method(console, 'error', () => {});
+  const oversized = { content: [{ type: 'text', text: 'x'.repeat(RESPONSE_CEILING_CHARS) }], structuredContent: { more: 'y' } };
+  const guarded = guard('some_tool', oversized);
+  assert.equal(guarded.isError, true);
+  assert.match(guarded.content[0].text, /some_tool produced a \d+-character response/);
+  assert.ok(resultChars(guarded) < 1000);
+
+  const fine = { content: [{ type: 'text', text: 'ok' }] };
+  assert.equal(guard('some_tool', fine), fine);
+});
+
+// ---------- the graph tools ----------
+
+test('schema_change_report shrinks an oversized graph and says so', () => {
+  const report = json(schemaChangeReport.handler(db, { limit: 100 }));
+  assert.equal(report.truncated, true);
+  assert.equal(report.limit_requested, 100);
+  assert.ok(report.limit_applied < 100 && report.nodes.length === report.limit_applied);
+  assert.ok(report.edges.length > 0 && report.edges.every((e) => !('id' in e) && e.source && e.target));
+
+  const byDefault = json(schemaChangeReport.handler(db, {}));
+  assert.ok(!('limit_applied' in byDefault), 'the default graph is returned as built');
+});
+
+test('a delta too dense to send twice keeps the app copy whole and abridges the text', () => {
+  const nodes = Array.from({ length: 40 }, (_, i) => ({ id: `n${i}`, kind: 'EntityType', label: `n${i}`, data: { change_count: i, endpoint: 'v1.0' } }));
+  const edges = Array.from({ length: 240 }, (_, i) => {
+    const [source, target, label] = [`n${i % 40}`, `n${(i * 7) % 40}`, `navigationProperty${i}`];
+    return { id: `${source}|navigation_property|${target}|${label}`, source, target, kind: 'navigation_property', label };
+  });
+  const delta = { nodes, edges, message: 'dense' };
+
+  const result = deltaResult(delta, delta);
+  assert.ok(resultChars(result) <= RESPONSE_CEILING_CHARS);
+  assert.equal(result.structuredContent.edges.length, 240, "the app's copy is never cut");
+  assert.match(result.content[0].text, /text abridged to fit/);
+
+  const small = { nodes: nodes.slice(0, 3), edges: edges.slice(0, 3), message: 'small' };
+  const text = deltaResult(small, small).content[0].text;
+  assert.ok(!text.includes('abridged'));
+  assert.equal(JSON.parse(text.match(/```json\n([\s\S]*?)\n```/)[1]).edges.length, 3);
+});

@@ -50,6 +50,7 @@ cd graph-atlas-mcp
 npm install
 npm run build
 npm test        # no database or network needed
+npm run measure # optional: each tool's response size against your database
 ```
 
 ### Populate the database (first run)
@@ -108,9 +109,9 @@ falls back to `./graph-atlas.db` in the current working directory.
 | Tool | Purpose |
 |---|---|
 | `search_changes` | Natural-language or keyword search across all sources. Hybrid (keyword + semantic via Reciprocal Rank Fusion) when an OpenAI key is configured, keyword-only otherwise. |
-| `get_recent_changes` | Structured query — filter by date, endpoint, object type/name, change kind, source. |
-| `get_object_history` | Full change history for one object (e.g. `group`, `accessPackage`), oldest to newest. Matches case-insensitively across sources. |
-| `get_change_detail` | Full detail for a single change record, plus related changes from the same day/object. |
+| `get_recent_changes` | Structured query — filter by date, endpoint, object type/name, change kind, source. Paged, newest first. |
+| `get_object_history` | Change history for one object (e.g. `group`, `accessPackage`), oldest to newest (or `order: "desc"`). Paged. Matches case-insensitively across sources. |
+| `get_change_detail` | Full detail for a single change record: the CSDL diff (elements added and removed), related changes from the same day/object, and permission context. |
 | `get_snapshot_summary` | Entity/property/enum counts per snapshot — "how big is Graph API right now?" |
 | `get_server_info` | About the server itself — running version, changelog entry, data freshness, and the two release channels (daily calendar-tagged database releases vs semver npm server releases). |
 | `get_permission_context` | Which permissions touch a Graph object, what each unlocks, who can grant them (heuristic — see limitations), and its recent changes. |
@@ -127,6 +128,35 @@ falls back to `./graph-atlas.db` in the current working directory.
 - "What's the history of the accessPackageSuggestion resource?"
 - "What changed in the last 7 days on the beta endpoint?"
 - "Show me sensitivity label or DLP policy changes"
+
+### Response sizes and paging
+
+Every tool response is sized to fit a single tool result: lists aim for 24,000 characters,
+and nothing over 60,000 leaves the server. Nothing is dropped to get there. A list that
+doesn't fit comes back in pages, and says so:
+
+- **Lists are paged.** `get_recent_changes`, `get_object_history` and
+  `get_permission_context` return `total_count`, `returned`, `offset` and `next_offset`.
+  Pass `next_offset` back as `offset` for the next page; `null` means that was the last
+  one. `search_changes` does the same without a total, which a ranked search doesn't have.
+  When a page is only part of the result, an `overview` (counts by change kind, the date
+  range, the busiest objects) describes all of it.
+- **List rows are summaries.** They carry every field of a change except the CSDL diff,
+  with `raw_diff_chars` in its place. Long values are clipped and flagged
+  (`old_value_truncated`).
+- **`get_change_detail` is where the diff is.** By default it returns the child elements
+  added and removed between the two versions of the type, not the two versions.
+  `raw_diff: "full"` returns the stored before/after text in 20,000-character windows
+  (`raw.next_offset` → `raw_offset`), and `related_offset` pages the related changes.
+- **A permission's endpoints are paged too.** Listing the permissions for an object shows
+  10 endpoints each; naming a permission shows 100. Either way
+  `graph_endpoints_total_count`, `graph_endpoints_by_method` and
+  `graph_endpoints_next_offset` (→ `endpoints_offset`) reach the rest, and
+  `endpoint_filter` narrows them (`"/users"`, `"POST"`).
+- **A graph has no pages.** If `schema_change_report` is asked for more nodes than fit,
+  it builds a smaller graph, sets `truncated` and reports `limit_applied`.
+
+`npm run measure` prints each tool's response size for the largest cases in your database.
 
 ## Schema visualiser
 
@@ -266,13 +296,11 @@ Real bugs caught and fixed while building this:
 - Backfilled changelog records are feature-level ("Added the X resource type"), not
   property-level like the seed and self-collected data — the official changelog doesn't
   include CSDL fragments.
-- **`get_permission_context` caps response size.** A common object like `user` matches 190+
-  permissions, and broad permissions like `Directory.ReadWrite.All` list 300+ endpoints — an
-  uncapped response hit 417KB in testing and caused a real MCP transport disconnect. Object-name
-  queries are capped to 25 permissions (narrowest-first by resource count, `limit` param up to
-  50) with `total_matching_count` telling you if more exist; each permission's `graph_endpoints`
-  is capped to 10 with `graph_endpoints_total_count`/`graph_endpoints_truncated`. Filter to a
-  specific `permission_name` to get one permission's full, untruncated detail.
+- **No response is unbounded, so large results take more than one call.** A common object
+  like `user` matches 190+ permissions, one permission lists 1,961 endpoints, and a single
+  enum's history carries megabytes of CSDL — responses of 417KB and later 1.8MB were what
+  dropped real MCP connections. Everything is still reachable, a page at a time: see
+  [Response sizes and paging](#response-sizes-and-paging).
 - **`grantable_by` (role<->permission mapping) is a heuristic correlation, not an authoritative
   mapping.** Microsoft doesn't publish an official crosswalk between Entra RBAC actions
   (`microsoft.directory/*`) and OAuth permission scopes (`User.Read.All`, etc.) — they're two
@@ -300,8 +328,9 @@ Real bugs caught and fixed while building this:
   misleading "grants 0 permissions".
 - Roles' Graph API route (`GET /roleManagement/directory/roleDefinitions`) requires an app
   registration with `RoleManagement.Read.Directory` + `Application.Read.All` that this project
-  doesn't have configured — `collect-roles.js` uses the PRD's documented fallback (scraping the
-  public Microsoft Learn permissions reference) instead.
+  doesn't have configured — `collect-roles.js` uses the PRD's documented fallback instead: the
+  Microsoft Learn built-in roles reference, read as markdown from the public
+  `MicrosoftDocs/entra-docs` repository.
 - `permissions.combined_with` (some endpoints require multiple scopes together, e.g.
   `Application.Read.All and Policy.Read.All`) isn't populated — Merill's page structure doesn't
   expose this reliably enough to scrape.

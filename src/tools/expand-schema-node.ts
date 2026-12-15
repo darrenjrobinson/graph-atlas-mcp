@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import type { DatabaseSync } from 'node:sqlite';
 import { entityNeighborhoodDelta, entityRolesDelta, entityUsageDelta, permissionDelta, roleDelta } from '../schema-graph.js';
-import { ok, fail, deltaText } from './app-helpers.js';
+import { fail, deltaResult } from './app-helpers.js';
 
 export const name = 'expand_schema_node';
 export const description =
@@ -37,5 +37,5 @@ export function handler(
             : entityUsageDelta(db, { nodeId: args.node_id, since: args.since });
 
   if ('error' in delta) return fail(delta.error);
-  return ok(deltaText(delta), delta as unknown as Record<string, unknown>);
+  return deltaResult(delta, delta as unknown as Record<string, unknown>);
 }

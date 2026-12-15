@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import type { DatabaseSync } from 'node:sqlite';
 import { buildEntityGraph, buildPermissionGraph, buildRoleGraph, normalizeSince } from '../schema-graph.js';
-import { ok, fail, deltaText } from './app-helpers.js';
+import { fail, deltaResult } from './app-helpers.js';
 
 export const name = 'visualize_schema_graph';
 export const description =
@@ -56,5 +56,5 @@ export function handler(
     total_count: result.total_count,
     truncated: result.truncated,
   };
-  return ok(deltaText({ nodes: result.nodes, edges: result.edges, message }), seed);
+  return deltaResult({ nodes: result.nodes, edges: result.edges, message }, seed);
 }
