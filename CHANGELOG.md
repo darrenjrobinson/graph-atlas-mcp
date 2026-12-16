@@ -53,7 +53,9 @@ GitHub release notes (scripts/extract-changelog.js).
   the whole result.
 - `get_permission_context`: `endpoints_limit`, `endpoints_offset` and `endpoint_filter` to
   page and narrow a permission's endpoints, and `graph_endpoints_by_method` on every
-  permission.
+  permission. An object's list says how to page one of its permissions
+  (`graph_endpoints_paging`): add `permission_name` and keep `object_name`, because the
+  offsets count only the endpoints that mention the object.
 - `npm run measure` prints each tool's response size for the largest cases in a database.
 
 ### Fixed

@@ -411,6 +411,44 @@ test('endpoint_filter narrows the endpoints and says what it narrowed from', () 
   assert.deepEqual([one.graph_endpoints.length, one.graph_endpoints_next_offset, one.graph_endpoints_truncated], [1, null, false]);
 });
 
+test("an object's endpoint offsets page that object's list, not the permission's whole one", () => {
+  const scoped = new DatabaseSync(':memory:');
+  scoped.exec(SCHEMA_SQL);
+  const insert = scoped.prepare(
+    `INSERT INTO permissions (permission_name, graph_endpoints, resources, collected_at) VALUES (?, ?, ?, '2026-10-22')`,
+  );
+  // every other endpoint is about widgets; 25 narrower permissions come before it in the list
+  const mixed = Array.from({ length: 60 }, (_, e) => `GET /${e % 2 ? 'gadgets' : 'widgets'}/{id}/part${e}`);
+  for (let i = 0; i < 25; i++) insert.run(`Widget.Narrow${i}.All`, JSON.stringify(['GET /widgets']), JSON.stringify(['widget']));
+  insert.run('Mixed.Read.All', JSON.stringify(mixed), JSON.stringify(['widget', 'gadget']));
+  const widgetOnes = mixed.filter((e) => e.includes('/widgets/'));
+
+  const listed = json(getPermissionContext.handler(scoped, { object_name: 'widget', offset: 25 }));
+  const [found] = listed.permissions;
+  assert.deepEqual([found.permission_name, found.graph_endpoints_total_count, found.graph_endpoints_next_offset], ['Mixed.Read.All', 30, 10]);
+  assert.match(listed.graph_endpoints_paging, /Keep object_name/);
+
+  // the call the response describes: the same one, with the permission named — and the
+  // permission-list offset still in it, as a caller repeating the call would leave it
+  const rest = [];
+  for (let at = found.graph_endpoints_next_offset; at !== null; ) {
+    const p = json(getPermissionContext.handler(scoped, { object_name: 'widget', offset: 25, permission_name: 'Mixed.Read.All', endpoints_limit: 7, endpoints_offset: at }));
+    assert.deepEqual([p.total_count, p.returned, p.offset], [1, 1, 0]);
+    assert.ok(p.permissions[0].graph_endpoints.length > 0 && rest.length < 60, 'paging advances and ends');
+    rest.push(...p.permissions[0].graph_endpoints);
+    at = p.permissions[0].graph_endpoints_next_offset;
+  }
+  assert.deepEqual([...found.graph_endpoints, ...rest], widgetOnes, 'every widget endpoint once, in order, and no others');
+
+  // and why object_name has to stay: without it the same offset lands in a different list
+  const whole = json(getPermissionContext.handler(scoped, { permission_name: 'Mixed.Read.All', endpoints_offset: 10 })).target;
+  assert.equal(whole.graph_endpoints_total_count, 60);
+  assert.notEqual(whole.graph_endpoints[0], widgetOnes[10]);
+
+  const short = json(getPermissionContext.handler(scoped, { object_name: 'widget', limit: 5 }));
+  assert.ok(!('graph_endpoints_paging' in short), 'not said when no listed permission has more endpoints');
+});
+
 // ---------- diffs ----------
 
 test('get_change_detail returns the CSDL as a diff by default', () => {

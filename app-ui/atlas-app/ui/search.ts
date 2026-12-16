@@ -2,7 +2,18 @@ import { search } from '../bridge.js';
 import type { SearchResult } from '../types.js';
 
 let timer: ReturnType<typeof setTimeout> | null = null;
-let lastTerm = '';
+// The search whose answer may be shown: every new search, and clearing the box, moves it on.
+let latest = 0;
+// Runs the search again for what is in the box, if its results are showing (set by initSearch).
+let rerun: () => void = () => {};
+
+/**
+ * The endpoint changed: results on show were found in the other one. Entity types differ
+ * between v1.0 and beta, so a beta-only pick expanded against v1.0 fails as "not found".
+ */
+export function refreshSearch() {
+  rerun();
+}
 
 const RESULTS_WIDTH = 340; // wider than the search box, so long names fit
 const FRAME_MARGIN = 8;
@@ -31,24 +42,37 @@ export function initSearch(onPick: (result: SearchResult) => void, getEndpoint: 
     if (timer) clearTimeout(timer);
     const term = input.value.trim();
     if (term.length < 2) {
+      latest++; // an answer still on its way is for a term no longer in the box
       results.hidden = true;
       return;
     }
-    timer = setTimeout(async () => {
-      lastTerm = term;
-      try {
-        const hits = await search(term, getEndpoint());
-        if (term !== lastTerm) return; // stale response
-        renderResults(results, hits, (r) => {
-          results.hidden = true;
-          input.value = '';
-          onPick(r);
-        });
-      } catch {
-        renderResults(results, [], () => {});
-      }
-    }, 300);
+    timer = setTimeout(() => void run(term), 300);
   });
+
+  async function run(term: string) {
+    const request = ++latest;
+    const endpoint = getEndpoint();
+    try {
+      const hits = await search(term, endpoint);
+      if (request !== latest) return; // a later search has taken over
+      // The endpoint changed while this was in flight: these are the other endpoint's types.
+      if (endpoint !== getEndpoint()) return void run(term);
+      renderResults(results, hits, (r) => {
+        // ...or changed since they were listed, without the change reaching refreshSearch
+        if (r.kind === 'EntityType' && endpoint !== getEndpoint()) return void run(term);
+        results.hidden = true;
+        input.value = '';
+        onPick(r);
+      });
+    } catch {
+      if (request === latest) renderResults(results, [], () => {});
+    }
+  }
+
+  rerun = () => {
+    const term = input.value.trim();
+    if (!results.hidden && term.length >= 2) void run(term);
+  };
 
   document.addEventListener('click', (e) => {
     if (!(e.target as HTMLElement).closest('#search-box')) results.hidden = true;

@@ -156,7 +156,10 @@ says so:
   10 endpoints each; naming a permission shows 100. Either way
   `graph_endpoints_total_count`, `graph_endpoints_by_method` and
   `graph_endpoints_next_offset` (→ `endpoints_offset`) reach the rest, and
-  `endpoint_filter` narrows them (`"/users"`, `"POST"`).
+  `endpoint_filter` narrows them (`"/users"`, `"POST"`). To walk one permission's
+  endpoints from an object's list, add `permission_name` and keep `object_name` and
+  `endpoint_filter` as they were: with `object_name` the list holds only the endpoints
+  that mention the object, so its offsets do not carry over to a call without it.
 - **A graph has no pages.** If `schema_change_report` is asked for more nodes than fit,
   it builds a smaller graph, sets `truncated` and reports `limit_applied`. The visualiser
   does the same for a neighbourhood too dense to send: it opens with the most-changed

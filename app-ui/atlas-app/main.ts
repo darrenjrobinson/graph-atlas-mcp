@@ -11,7 +11,7 @@ import { pairLines } from './viz/layout.js';
 import { buildExportJson, exportBaseName, exportPng } from './export.js';
 import { renderLegend } from './viz/legend.js';
 import { initPanel, showPanel, hidePanel } from './ui/panel.js';
-import { initSearch } from './ui/search.js';
+import { initSearch, refreshSearch } from './ui/search.js';
 import { initToolbar, getView, getEndpoint, getSince, getSinceWindow, setView, setEndpoint, setSince } from './ui/toolbar.js';
 import type { Delta, EdgeKind, GraphNode, Seed, SearchResult, StoreSnapshot, ViewKind } from './types.js';
 
@@ -326,7 +326,10 @@ function initUi() {
 
   initToolbar({
     onViewChange: reExpandFocus,
-    onEndpointChange: reExpandFocus,
+    onEndpointChange: () => {
+      reExpandFocus();
+      refreshSearch();
+    },
     onSinceChange: () => setStatus('Change window updated — applies to new fetches'),
     onReset: resetCanvas,
   });

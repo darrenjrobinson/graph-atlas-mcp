@@ -14,8 +14,11 @@ export const description =
   'Role<->permission cross-referencing is a heuristic correlation (no official Microsoft crosswalk exists) — treat ' +
   '"grantable_by" as a strong signal to verify, not ground truth. ' +
   'Both lists are paged. Permissions: total_count and next_offset — pass next_offset back as offset. Each permission\'s ' +
-  'graph_endpoints: graph_endpoints_total_count, graph_endpoints_by_method and graph_endpoints_next_offset — name the ' +
-  'permission and pass that back as endpoints_offset to walk a long list, or narrow it with endpoint_filter.';
+  'graph_endpoints: graph_endpoints_total_count, graph_endpoints_by_method and graph_endpoints_next_offset. To walk one ' +
+  'permission\'s endpoints, repeat the call that listed them with permission_name added and graph_endpoints_next_offset ' +
+  'as endpoints_offset, keeping object_name and endpoint_filter exactly as they were: with object_name the list holds ' +
+  'only the endpoints that mention that object, so its offsets and counts do not carry over to a call without it. ' +
+  'endpoint_filter narrows the list.';
 
 export const inputSchema = z.object({
   object_name: z.string().optional().describe('e.g. administrativeUnit, user, group, accessPackage, synchronizationJob'),
@@ -27,11 +30,15 @@ export const inputSchema = z.object({
   limit: z.number().int().min(1).max(50).default(25).describe(
     'Max permissions to return when using object_name (sorted narrowest-first by resource count); broad objects like "user" can match 100+',
   ),
-  offset: z.number().int().min(0).default(0).describe('Permissions to skip when using object_name — the next_offset of the previous page'),
+  offset: z.number().int().min(0).default(0).describe(
+    'Permissions to skip when using object_name — the next_offset of the previous page. Ignored when permission_name is given',
+  ),
   endpoints_limit: z.number().int().min(1).max(200).optional().describe(
     'graph_endpoints per permission. Default 10 when listing permissions for an object, 100 when permission_name is given',
   ),
-  endpoints_offset: z.number().int().min(0).default(0).describe('graph_endpoints to skip — the graph_endpoints_next_offset of the previous page'),
+  endpoints_offset: z.number().int().min(0).default(0).describe(
+    'graph_endpoints to skip — the graph_endpoints_next_offset of the previous page, from a call with the same object_name and endpoint_filter',
+  ),
   endpoint_filter: z.string().optional().describe('Only graph_endpoints containing this text (case-insensitive), e.g. "/users" or "POST"'),
 });
 
@@ -59,7 +66,9 @@ export function handler(db: DatabaseSync, args: Args) {
   }
 
   const objectName = args.object_name as string;
-  const offset = args.offset ?? 0;
+  // A named permission is a list of one, so a permission offset carried over from the page
+  // it was found on would skip the very thing asked for.
+  const offset = args.permission_name ? 0 : args.offset ?? 0;
   const { permissions, total_matching_count } = getPermissionsForObject(db, objectName, {
     permissionName: args.permission_name,
     limit: args.limit,
@@ -85,6 +94,16 @@ export function handler(db: DatabaseSync, args: Args) {
     object_name: objectName,
     ...page(total_matching_count, offset, kept.length),
     permissions: kept,
+    // Said in the response as well as the description: these offsets are positions in the
+    // list as scoped to this object, and permission_name alone pages a different, longer one.
+    ...(kept.some((p) => p.graph_endpoints_next_offset !== null)
+      ? {
+          graph_endpoints_paging:
+            `For more of one permission's graph_endpoints, repeat this call with permission_name added and its ` +
+            `graph_endpoints_next_offset as endpoints_offset. Keep object_name${args.endpoint_filter ? ' and endpoint_filter' : ''}: ` +
+            `the offsets count only the endpoints listed for "${objectName}".`,
+        }
+      : {}),
     recent_changes: recentChanges,
   }));
 
