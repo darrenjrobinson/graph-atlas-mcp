@@ -322,7 +322,10 @@ Real bugs caught and fixed while building this:
   separate authorization systems that happen to govern overlapping resource types.
   `scripts/build-role-permission-map.js` matches a permission's primary resource (derived from
   its own name, e.g. `AdministrativeUnit.Read.All` -> `administrativeUnit`) against roles' actions
-  on that same resource. Verify `grantable_by` results before treating them as authoritative.
+  on that same resource. A hyphenated name is an area and a sub-resource
+  (`TenantGovernance-Invitation.Read.All`), and is matched one level down the action path
+  (`microsoft.directory/tenantGovernance/invitations/...`). Verify `grantable_by` results before
+  treating them as authoritative.
   Matching is by **operation category** (read/create/update/delete/restore/enable/disable/invite/
   license/session/all), not a coarse read-vs-write binary — an earlier binary version produced a
   confirmed false positive ("Directory Writers" has create/update/enable/disable actions on
