@@ -21,13 +21,21 @@
 // against that specificity instead of collapsing everything into read/write fixes this class of
 // bug. ~83% of permissions are still plain Read/ReadWrite (any mutate action satisfies
 // ReadWrite) — the category taxonomy below only needs to special-case the narrower verbs.
+//
+// Some permissions name a sub-resource of an area, with a hyphen:
+// "TenantGovernance-Invitation.Read.All". The RBAC actions for it sit one level down the
+// action path, "microsoft.directory/tenantGovernance/invitations/standard/read", so the
+// permission is matched on the area AND that next segment (see permissionResourceKeys).
+// Matching the first name segment whole, as for every other permission, looked for a resource
+// called "tenantgovernance-invitations" and linked none of the four Tenant Governance roles
+// to anything.
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { openDb } from './schema.js';
 
 const DB_PATH = fileURLToPath(new URL('../graph-atlas.db', import.meta.url));
 
-function pluralize(name) {
+export function pluralize(name) {
   if (/[sxz]$|[cs]h$/i.test(name)) return `${name}es`;
   if (/[^aeiou]y$/i.test(name)) return `${name.slice(0, -1)}ies`;
   return `${name}s`;
@@ -37,7 +45,7 @@ function pluralize(name) {
 // (e.g. "appRoleAssignments/read" -> "read"). Testing the whole verb path instead of just the
 // last segment previously caused a substring false positive: a generic WRITE regex matched
 // "assign" inside "appRoleAssignments", misclassifying a pure read action as a write action.
-function classifyAction(action) {
+export function classifyAction(action) {
   const m = action.match(/^microsoft\.directory\/([a-zA-Z.]+)\/(.+)$/);
   if (!m) return null;
   const [, resourceSegment, verbPath] = m;
@@ -59,7 +67,13 @@ function classifyAction(action) {
 
   // resourceSegment can be dotted (e.g. "groups.unified", "deletedItems.users") — index on the
   // first segment only.
-  return { resourceKey: resourceSegment.split('.')[0].toLowerCase(), category };
+  const resourceKey = resourceSegment.split('.')[0].toLowerCase();
+  // The segment after the resource, when the action has more than a verb: a sub-resource
+  // ("tenantGovernance/invitations/create") or a property set ("users/standard/read"). Only a
+  // hyphenated permission name ever asks for one, so a property set matches nothing.
+  const segments = verbPath.split('/');
+  const subKey = segments.length > 1 ? `${resourceKey}/${segments[0].toLowerCase()}` : null;
+  return { resourceKey, subKey, category };
 }
 
 // Graph permission naming is {Resource}.{Verb}.{Scope}. Maps the verb segment to the set of
@@ -83,7 +97,7 @@ const VERB_REQUIREMENTS = {
   manageidentities: ['update', 'all'],
 };
 
-function permissionRequiredCategories(permissionName) {
+export function permissionRequiredCategories(permissionName) {
   const verbSegment = (permissionName.split('.')[1] ?? '').toLowerCase();
   if (VERB_REQUIREMENTS[verbSegment]) return VERB_REQUIREMENTS[verbSegment];
   // General fallback for anything not explicitly bucketed above: verb segments starting with
@@ -94,21 +108,44 @@ function permissionRequiredCategories(permissionName) {
   return ANY_MUTATE;
 }
 
-// "AdministrativeUnit.Read.All" -> "administrativeunit", "AccessReview.ReadWrite.All" -> "accessreview".
-// Standard Graph permission naming is {Resource}.{Verb}.{Scope} — the first segment is the resource.
-function permissionPrimaryResource(permissionName) {
-  return permissionName.split('.')[0].toLowerCase();
+// The role-index keys a permission is looked up under.
+//
+// Standard Graph permission naming is {Resource}.{Verb}.{Scope} — the first segment is the
+// resource, and RBAC action paths name it in the plural:
+//   "AdministrativeUnit.Read.All" -> ["administrativeunits"]
+//
+// A hyphen in that first segment is {Area}-{SubResource}, and the action path is
+// microsoft.directory/{area}/{subResources}/...:
+//   "TenantGovernance-Invitation.Read.All" -> ["tenantgovernance/invitations"]
+// The area is taken as written. An area that is itself a collection is already plural in the
+// permission ("LifecycleWorkflows-Workflow" -> "lifecycleworkflows/workflows"), and pluralizing
+// it would reach across to a different resource's actions: "User-Mail" is not about
+// microsoft.directory/users/mail. Such a name is never also tried whole or by area alone: it
+// asks for less than the area, and a role that can only read invitations cannot read settings.
+// (The reverse, an action on the whole area standing for each sub-resource, is not assumed
+// either. No role publishes one for an area that has such permissions.)
+export function permissionResourceKeys(permissionName) {
+  const resource = permissionName.split('.')[0].toLowerCase();
+  const hyphen = resource.indexOf('-');
+  if (hyphen < 0) return [pluralize(resource)];
+  const area = resource.slice(0, hyphen);
+  const sub = resource.slice(hyphen + 1);
+  return area && sub ? [`${area}/${pluralize(sub)}`] : [];
 }
 
-function main() {
-  const db = openDb(DatabaseSync, DB_PATH);
-
-  const roles = db.prepare('SELECT template_id, actions FROM roles').all();
-  const permissions = db.prepare('SELECT permission_name FROM permissions').all();
-  console.log(`Cross-referencing ${roles.length} roles against ${permissions.length} permissions...`);
-
-  // Index: normalized plural resource key -> [{ template_id, category }]
+/**
+ * The role<->permission links for these roles and permissions: one per role and permission,
+ * carrying the category of the first of the role's actions that satisfies the permission.
+ * `roles` are { template_id, actions } with actions as stored (a JSON array, or null).
+ */
+export function buildLinks(roles, permissionNames) {
+  // Index: resource key (or area/sub-resource key) -> [{ template_id, category }]
   const roleIndex = new Map();
+  const index = (key, entry) => {
+    const list = roleIndex.get(key) ?? [];
+    list.push(entry);
+    roleIndex.set(key, list);
+  };
   for (const role of roles) {
     let actions;
     try {
@@ -119,32 +156,57 @@ function main() {
     for (const action of actions) {
       const classified = classifyAction(action);
       if (!classified) continue;
-      const list = roleIndex.get(classified.resourceKey) ?? [];
-      list.push({ template_id: role.template_id, category: classified.category });
-      roleIndex.set(classified.resourceKey, list);
+      const entry = { template_id: role.template_id, category: classified.category };
+      index(classified.resourceKey, entry);
+      if (classified.subKey) index(classified.subKey, entry);
     }
   }
 
-  db.exec('DELETE FROM role_permission_map');
-  const insertStmt = db.prepare('INSERT INTO role_permission_map (role_template_id, permission_name, grant_type) VALUES (?, ?, ?)');
-
-  let linked = 0;
-  for (const perm of permissions) {
-    const required = permissionRequiredCategories(perm.permission_name);
-    const key = pluralize(permissionPrimaryResource(perm.permission_name));
-    const matches = roleIndex.get(key);
-    if (!matches) continue;
-
+  const links = [];
+  for (const permissionName of permissionNames) {
+    const required = permissionRequiredCategories(permissionName);
     const seen = new Set(); // dedupe role_template_id within this permission
-    for (const { template_id, category } of matches) {
-      if (!required.includes(category) || seen.has(template_id)) continue;
-      seen.add(template_id);
-      insertStmt.run(template_id, perm.permission_name, category);
-      linked++;
+    for (const key of permissionResourceKeys(permissionName)) {
+      for (const { template_id, category } of roleIndex.get(key) ?? []) {
+        if (!required.includes(category) || seen.has(template_id)) continue;
+        seen.add(template_id);
+        links.push({ role_template_id: template_id, permission_name: permissionName, grant_type: category });
+      }
     }
   }
+  return links;
+}
 
-  console.log(`Done. Created ${linked} role<->permission links.`);
+/**
+ * Replace the stored map with these links, as one transaction: a run that dies part-way
+ * leaves the map it found, not an empty or half-built one that the next data release would
+ * carry forward.
+ */
+export function writeLinks(db, links) {
+  const insertStmt = db.prepare('INSERT INTO role_permission_map (role_template_id, permission_name, grant_type) VALUES (?, ?, ?)');
+  db.exec('BEGIN');
+  try {
+    db.exec('DELETE FROM role_permission_map');
+    for (const link of links) insertStmt.run(link.role_template_id, link.permission_name, link.grant_type);
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
+}
+
+function main() {
+  const db = openDb(DatabaseSync, DB_PATH);
+
+  const roles = db.prepare('SELECT template_id, actions FROM roles').all();
+  const permissions = db.prepare('SELECT permission_name FROM permissions').all();
+  console.log(`Cross-referencing ${roles.length} roles against ${permissions.length} permissions...`);
+
+  const links = buildLinks(roles, permissions.map((p) => p.permission_name));
+
+  writeLinks(db, links);
+
+  console.log(`Done. Created ${links.length} role<->permission links.`);
   db.close();
 }
 
