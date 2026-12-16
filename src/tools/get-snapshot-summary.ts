@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { jsonResult } from './respond.js';
 import type { DatabaseSync, SQLInputValue } from 'node:sqlite';
 
 export const name = 'get_snapshot_summary';
@@ -27,7 +28,5 @@ export function handler(db: DatabaseSync, args: { date?: string; endpoint?: 'v1.
   const sql = `SELECT * FROM snapshots ${where} ${orderLimit}`;
   const rows = db.prepare(sql).all(...params);
 
-  return {
-    content: [{ type: 'text' as const, text: JSON.stringify({ count: rows.length, snapshots: rows }, null, 2) }],
-  };
+  return jsonResult({ count: rows.length, snapshots: rows });
 }

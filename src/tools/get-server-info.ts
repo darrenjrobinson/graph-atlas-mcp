@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { jsonResult } from './respond.js';
 import type { DatabaseSync } from 'node:sqlite';
 import { fetchLatestDataRelease, GITHUB_REPO } from '../github-releases.js';
 import { PACKAGE_ROOT, VERSION } from '../version.js';
@@ -120,7 +121,5 @@ export async function handler(db: DatabaseSync, _args: Record<string, never>) {
     },
   };
 
-  return {
-    content: [{ type: 'text' as const, text: JSON.stringify(info, null, 2) }],
-  };
+  return jsonResult(info);
 }

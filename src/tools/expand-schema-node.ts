@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import type { DatabaseSync } from 'node:sqlite';
 import { entityNeighborhoodDelta, entityRolesDelta, entityUsageDelta, permissionDelta, roleDelta } from '../schema-graph.js';
-import { ok, fail, deltaText } from './app-helpers.js';
+import { ok, fail, deltaText, fitGraph } from './app-helpers.js';
 
 export const name = 'expand_schema_node';
 export const description =
@@ -25,17 +25,19 @@ export function handler(
   args: { node_id: string; kind: 'EntityType' | 'Permission' | 'Role'; view?: 'entity' | 'permission' | 'role'; endpoint?: 'v1.0' | 'beta'; since?: string },
 ) {
   const view = args.view ?? 'entity';
-  const delta =
+  // Only the schema neighbourhood takes a limit — it is the one expansion whose size the
+  // schema decides (the others are held by the caps in schema-graph.ts).
+  const build = (limit: number | undefined) =>
     args.kind === 'Role'
       ? roleDelta(db, { nodeId: args.node_id, since: args.since })
       : args.kind === 'Permission'
         ? permissionDelta(db, { nodeId: args.node_id, since: args.since })
         : view === 'entity'
-          ? entityNeighborhoodDelta(db, { nodeId: args.node_id, endpoint: args.endpoint, since: args.since })
+          ? entityNeighborhoodDelta(db, { nodeId: args.node_id, endpoint: args.endpoint, since: args.since, limit })
           : view === 'role'
             ? entityRolesDelta(db, { nodeId: args.node_id, since: args.since })
             : entityUsageDelta(db, { nodeId: args.node_id, since: args.since });
 
-  if ('error' in delta) return fail(delta.error);
-  return ok(deltaText(delta), delta as unknown as Record<string, unknown>);
+  const result = fitGraph(build, (delta) => ok(deltaText(delta), delta as unknown as Record<string, unknown>));
+  return 'error' in result ? fail(result.error) : result;
 }

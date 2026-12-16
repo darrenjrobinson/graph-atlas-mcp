@@ -28,6 +28,11 @@ function parseFencedDelta(text: string | undefined): Record<string, unknown> | n
     if (Array.isArray(parsed.nodes)) {
       parsed.nodes = parsed.nodes.map(({ id, kind, label, ...data }: Record<string, unknown>) => ({ id, kind, label, data }));
     }
+    // The text block leaves edge ids out (each is its other four fields joined), but the
+    // store keys edges by id — without one, every edge after the first was dropped.
+    if (Array.isArray(parsed.edges)) {
+      parsed.edges = parsed.edges.map((e: Record<string, unknown>) => ({ id: `${e.source}|${e.kind}|${e.target}|${e.label}`, ...e }));
+    }
     return parsed;
   } catch {
     return null;
@@ -54,8 +59,13 @@ export function expand(args: { node_id: string; kind: NodeKind; view: string; en
   return call<Delta>('expand_schema_node', args);
 }
 
-export async function search(query: string): Promise<SearchResult[]> {
-  const { results } = await call<{ results?: SearchResult[] }>('search_schema_objects', { query });
+/**
+ * The endpoint decides which snapshot entity-type names come from. Left out, the server
+ * searches v1.0 — which is how the search box could never find a beta-only type such as
+ * managedTenants.managedTenant, whatever the endpoint picker said.
+ */
+export async function search(query: string, endpoint?: string): Promise<SearchResult[]> {
+  const { results } = await call<{ results?: SearchResult[] }>('search_schema_objects', { query, ...(endpoint ? { endpoint } : {}) });
   return results ?? [];
 }
 

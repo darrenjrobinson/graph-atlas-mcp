@@ -1,8 +1,14 @@
 import { z } from 'zod';
 import type { DatabaseSync, SQLInputValue } from 'node:sqlite';
+import { CHANGE_SUMMARY_COLUMNS, changeOverview, toSummary } from '../change-rows.js';
+import { fitRows, jsonResult, lazy, page } from './respond.js';
 
 export const name = 'get_recent_changes';
-export const description = 'Structured, filterable query over the change history — filter by date, endpoint, object type/name, change kind, and source.';
+export const description =
+  'Structured, filterable query over the change history — filter by date, endpoint, object type/name, change kind, and source. ' +
+  'Returns compact rows, newest first, with total_count and next_offset: pass next_offset back as offset for the next page. ' +
+  'When only part of the result is returned, an overview (counts by change kind, busiest objects, date range) describes all of it. ' +
+  'Rows never carry the CSDL diff — raw_diff_chars says one exists; get_change_detail returns it.';
 
 export const inputSchema = z.object({
   since: z.string().optional().describe('ISO date (YYYY-MM-DD); defaults to 7 days ago'),
@@ -12,6 +18,7 @@ export const inputSchema = z.object({
   change_kind: z.enum(['added', 'removed', 'modified', 'renamed', 'deprecated']).optional(),
   source: z.enum(['seed-entra-ms', 'backfill-graph-changelog', 'self']).optional(),
   limit: z.number().int().min(1).max(200).default(50),
+  offset: z.number().int().min(0).default(0).describe('Rows to skip — the next_offset of the previous page'),
 });
 
 type Args = {
@@ -22,6 +29,7 @@ type Args = {
   change_kind?: string;
   source?: string;
   limit?: number;
+  offset?: number;
 };
 
 export function handler(db: DatabaseSync, args: Args) {
@@ -50,11 +58,23 @@ export function handler(db: DatabaseSync, args: Args) {
     params.push(args.source);
   }
 
+  const where = conditions.join(' AND ');
   const limit = Math.min(args.limit ?? 50, 200);
-  const sql = `SELECT * FROM changes WHERE ${conditions.join(' AND ')} ORDER BY detected_at DESC LIMIT ?`;
-  const rows = db.prepare(sql).all(...params, limit);
+  const offset = args.offset ?? 0;
 
-  return {
-    content: [{ type: 'text' as const, text: JSON.stringify({ since, count: rows.length, results: rows }, null, 2) }],
-  };
+  const total = (db.prepare(`SELECT COUNT(*) AS c FROM changes WHERE ${where}`).get(...params) as { c: number }).c;
+  // id breaks ties so pages never overlap: a whole day's rows share one detected_at.
+  const rows = db
+    .prepare(`SELECT ${CHANGE_SUMMARY_COLUMNS} FROM changes WHERE ${where} ORDER BY detected_at DESC, id DESC LIMIT ? OFFSET ?`)
+    .all(...params, limit, offset) as Array<Record<string, unknown>>;
+
+  const overview = lazy(() => changeOverview(db, where, params, { topObjects: !args.object_name }));
+  const { payload } = fitRows(rows.map((row) => toSummary(row)), (kept) => ({
+    since,
+    ...page(total, offset, kept.length),
+    ...(kept.length < total ? { overview: overview() } : {}),
+    results: kept,
+  }));
+
+  return jsonResult(payload);
 }

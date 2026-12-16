@@ -430,6 +430,15 @@ button.ghost:disabled:hover { background: transparent; }
   margin-top: 14px;
 }
 
+.timeline-note {
+  color: var(--text-dim);
+  font-size: 0.82rem;
+  line-height: 1.45;
+  margin: 6px 0 0;
+}
+
+.timeline-note.error { color: var(--danger); margin-top: 14px; }
+
 .timeline {
   list-style: none;
   margin: 6px 0 0;

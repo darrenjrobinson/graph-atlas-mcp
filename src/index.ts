@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { join } from 'node:path';
 import { openDatabase } from './db.js';
 import { VERSION } from './version.js';
+import { guard } from './tools/respond.js';
 import * as searchChanges from './tools/search-changes.js';
 import * as getRecentChanges from './tools/get-recent-changes.js';
 import * as getObjectHistory from './tools/get-object-history.js';
@@ -35,7 +36,9 @@ const INSTRUCTIONS =
   `(e.g. v${VERSION}) whose GitHub release notes carry the changelog. When asked about this server itself or ` +
   `"what's new in the latest Graph Atlas release", call get_server_info first — it reports the running version, ` +
   `its changelog entry, data freshness, and release links. For what changed in the Microsoft Graph schema, use ` +
-  `get_recent_changes or search_changes.`;
+  `get_recent_changes or search_changes. Responses are sized to fit one tool result: lists return compact rows with ` +
+  `total_count and next_offset (pass it back as offset for the next page), and never the CSDL diff itself — ` +
+  `call get_change_detail with a row's id for what changed in the schema.`;
 
 /** _meta helpers — ship both the spec key and the deprecated flat key for host compat. */
 function uiMeta(visibility: string[], withResource: boolean) {
@@ -66,8 +69,9 @@ async function main() {
     server.registerTool(
       tool.name,
       { description: tool.description, inputSchema: tool.inputSchema },
+      // guard() is the size ceiling every tool answers to — see tools/respond.ts.
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      (args: any) => tool.handler(db, args),
+      async (args: any) => guard(tool.name, await tool.handler(db, args)),
     );
   }
 
@@ -86,7 +90,7 @@ async function main() {
       tool.name,
       { description: tool.description, inputSchema: tool.inputSchema, _meta: uiMeta(visibility, withResource) },
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      (args: any) => tool.handler(db, args),
+      async (args: any) => guard(tool.name, await tool.handler(db, args)),
     );
   }
 

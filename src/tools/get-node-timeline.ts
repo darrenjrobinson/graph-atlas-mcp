@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import type { DatabaseSync, SQLInputValue } from 'node:sqlite';
 import { normalizeSince } from '../schema-graph.js';
-import { ok, fail } from './app-helpers.js';
+import { ok } from './app-helpers.js';
 
 export const name = 'get_node_timeline';
 export const description =
@@ -14,6 +14,8 @@ export const inputSchema = z.object({
   since: z.string().optional().describe('ISO date or day count (e.g. "90")'),
   limit: z.number().int().min(1).max(50).default(20),
 });
+
+const DESCRIPTION_CLIP_CHARS = 400;
 
 export function handler(db: DatabaseSync, args: { node_id: string; endpoint?: 'v1.0' | 'beta'; since?: string; limit?: number }) {
   // object_name casing differs across sources (CSDL camelCase vs lowercase URL slugs) — match
@@ -32,7 +34,12 @@ export function handler(db: DatabaseSync, args: { node_id: string; endpoint?: 'v
 
   const where = conditions.join(' AND ');
   const total = (db.prepare(`SELECT COUNT(*) c FROM changes WHERE ${where}`).get(...params) as { c: number }).c;
-  if (total === 0) return fail(`No recorded changes for "${args.node_id}".`);
+  // No changes is an answer, not a failure: most entity types have none in any given window.
+  // As an error it reached the app as a red line in the status bar and nothing in the panel
+  // the History button sits in, which read as the button doing nothing.
+  if (total === 0) {
+    return ok(`${args.node_id}: no recorded changes${args.since ? ` since ${normalizeSince(args.since)}` : ''}`, { object: args.node_id, total: 0, events: [] });
+  }
 
   const limit = args.limit ?? 20;
   const events = db
@@ -47,6 +54,12 @@ export function handler(db: DatabaseSync, args: { node_id: string; endpoint?: 'v
     property_name: string | null;
     description: string | null;
   }>;
+
+  // Backfilled changelog prose runs to 4,000+ characters an event — 50 of those is 200KB into
+  // a side panel that shows a line each.
+  for (const ev of events) {
+    if (ev.description && ev.description.length > DESCRIPTION_CLIP_CHARS) ev.description = `${ev.description.slice(0, DESCRIPTION_CLIP_CHARS)}…`;
+  }
 
   return ok(`${args.node_id}: ${total} change(s), returning ${events.length}`, { object: args.node_id, total, events });
 }

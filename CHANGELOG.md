@@ -11,6 +11,73 @@ GitHub release notes (scripts/extract-changelog.js).
 
 ## [Unreleased]
 
+### Changed
+
+- Every tool response is now sized to fit one tool result: lists aim for 24,000 characters
+  and nothing over 60,000 is sent. Before this, `get_object_history`, `search_changes` and
+  `get_change_detail` could each return 1.8MB for a single large enum, because every change
+  row carried two full copies of the type's CSDL. The limit is enforced in one place for all
+  tools, so a tool added later is held to it too.
+- `get_recent_changes`, `get_object_history` and `search_changes` return summary rows: every
+  field of a change except the CSDL diff, with `raw_diff_chars` in its place and null fields
+  left out. Long values are clipped and flagged. `count` is replaced by `total_count`,
+  `returned`, `offset` and `next_offset`.
+- `get_change_detail` returns the CSDL as a diff, the child elements added and removed
+  between the two versions, where it used to return both versions whole. `raw_diff: "full"`
+  returns the stored text, in 20,000-character windows.
+- `get_object_history` returns 50 changes by default (up to 200), where it used to return
+  all of them. `get_change_detail` returns 25 related changes a page.
+- `get_permission_context` reports `total_count`, `returned`, `offset` and `next_offset` in
+  place of `total_matching_count` and `permissions_shown`.
+- `schema_change_report` edges no longer carry an `id` (it repeated the other four fields),
+  and a `limit` too large to fit is reduced, with `truncated` and `limit_applied` saying so.
+- `search_changes` ranks its best 500 matches for a query and serves every page from that one
+  ranking, where each call used to rank only as many as it returned. Results past the first
+  page are now reachable; hybrid order can differ slightly from 1.0.0, because rows are
+  scored on their rank in both lists further down.
+- Visualiser: a neighbourhood too dense to send is opened with fewer neighbours (the
+  most-changed), and its message says how many of how many are shown. Nothing in today's
+  schema is that dense.
+- Responses are compact JSON, no longer indented.
+
+### Added
+
+- Paging on every list: `offset` on `get_recent_changes`, `get_object_history`,
+  `search_changes` and `get_permission_context`, and `related_offset` on
+  `get_change_detail`. Pass a response's `next_offset` back to get the next page.
+- `get_change_detail`: `permission_context_total_count`, how many permissions touch the
+  object in all. `permission_context` has always been the narrowest ten.
+- `get_object_history`: `limit` and `order` (`asc` or `desc`).
+- An `overview` on `get_recent_changes` and `get_object_history` whenever a page is only
+  part of the result: counts by change kind, the date range and the busiest objects, for
+  the whole result.
+- `get_permission_context`: `endpoints_limit`, `endpoints_offset` and `endpoint_filter` to
+  page and narrow a permission's endpoints, and `graph_endpoints_by_method` on every
+  permission. An object's list says how to page one of its permissions
+  (`graph_endpoints_paging`): add `permission_name` and keep `object_name`, because the
+  offsets count only the endpoints that mention the object.
+- `npm run measure` prints each tool's response size for the largest cases in a database.
+
+### Fixed
+
+- `get_permission_context` returned at most 10 endpoints for a permission however it was
+  asked, although the README said that naming the permission returned all of them. Naming
+  a permission now returns 100, and the rest can be paged.
+- Visualiser: in a host that delivers only a tool's text and not its structured content,
+  an expansion drew a single edge. The text form has no edge ids and the app keyed edges by
+  id, so every edge after the first was discarded.
+- Visualiser: the change timeline was sent every event's description whole, which for
+  backfilled changelog entries is up to 4,400 characters each. They are now clipped to 400.
+- Visualiser: the search box looked only in v1.0, whichever endpoint was selected, so a type
+  that exists only in beta (`managedTenants.managedTenant`, for one) could not be found.
+- Visualiser: *History* on a type with no changes in the chosen window looked like it did
+  nothing. The answer was reported as an error, in red, in the status bar, and the panel
+  the button sits in did not change. `get_node_timeline` now answers "no recorded changes"
+  as a result, and the panel says so under a *Change history* heading that names the
+  window. The button shows *Loading…* while it waits, stays as *Refresh history* so the
+  timeline can be fetched again for a longer window, and a lookup that does fail is
+  reported in the panel as well as the status bar.
+
 ## [1.0.0] - 2026-12-13
 
 ### Added

@@ -11,8 +11,8 @@ import { pairLines } from './viz/layout.js';
 import { buildExportJson, exportBaseName, exportPng } from './export.js';
 import { renderLegend } from './viz/legend.js';
 import { initPanel, showPanel, hidePanel } from './ui/panel.js';
-import { initSearch } from './ui/search.js';
-import { initToolbar, getView, getEndpoint, getSince, setView, setEndpoint, setSince } from './ui/toolbar.js';
+import { initSearch, refreshSearch } from './ui/search.js';
+import { initToolbar, getView, getEndpoint, getSince, getSinceWindow, setView, setEndpoint, setSince } from './ui/toolbar.js';
 import type { Delta, EdgeKind, GraphNode, Seed, SearchResult, StoreSnapshot, ViewKind } from './types.js';
 
 const $ = (id: string) => document.getElementById(id)!;
@@ -238,14 +238,18 @@ async function exportGraph() {
 async function loadHistory(node: GraphNode) {
   setStatus(`Loading ${node.label} history…`);
   const generation = canvasGeneration;
+  const { label, allTime } = getSinceWindow();
   try {
     const { total, events } = await bridge.timeline(node.id, { since: getSince() });
-    node.timeline = { total, events };
+    node.timeline = { total, events, window: label, allTime };
     if (generation !== canvasGeneration) return; // Reset closed the panel; don't reopen it
-    setStatus(`${node.label}: ${total} recorded change(s)`);
-    openPanel(node);
+    setStatus(total ? `${node.label}: ${total} recorded change(s)` : `${node.label}: no recorded changes (${label})`);
+    openPanel(node, { revealHistory: true });
   } catch (err) {
-    if (generation === canvasGeneration) setStatus((err as Error).message, true);
+    if (generation !== canvasGeneration) return;
+    const message = (err as Error).message;
+    setStatus(message, true);
+    openPanel(node, { revealHistory: true, historyError: message });
   }
 }
 
@@ -267,8 +271,8 @@ function relationshipsOf(node: GraphNode): string[] {
   return pairLines(touching).sort((a, b) => a.localeCompare(b));
 }
 
-function openPanel(node: GraphNode) {
-  showPanel(node, { isFocus: node.id === store.getFocusId(), relationships: relationshipsOf(node) });
+function openPanel(node: GraphNode, history: { revealHistory?: boolean; historyError?: string } = {}) {
+  showPanel(node, { isFocus: node.id === store.getFocusId(), relationships: relationshipsOf(node), ...history });
 }
 
 function redistributeNow() {
@@ -322,7 +326,10 @@ function initUi() {
 
   initToolbar({
     onViewChange: reExpandFocus,
-    onEndpointChange: reExpandFocus,
+    onEndpointChange: () => {
+      reExpandFocus();
+      refreshSearch();
+    },
     onSinceChange: () => setStatus('Change window updated — applies to new fetches'),
     onReset: resetCanvas,
   });
@@ -337,7 +344,7 @@ function initUi() {
     e.preventDefault();
     redistributeNow();
   });
-  initSearch(loadAndFocus);
+  initSearch(loadAndFocus, getEndpoint);
   initExpandToggle();
   initCreditLink();
   store.subscribe(onStoreChange);
