@@ -11,6 +11,8 @@ GitHub release notes (scripts/extract-changelog.js).
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-16
+
 ### Changed
 
 - Every tool response is now sized to fit one tool result: lists aim for 24,000 characters
