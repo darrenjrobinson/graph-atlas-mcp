@@ -20,7 +20,7 @@ Microsoft Graph evolves continuously across `v1.0` and `beta`. The official chan
 | `backfill-graph-changelog` | One-time scrape of Microsoft's official "What's New" history, classified into 8 IAM object families | Feature-level |
 | `self` | Daily `$metadata` fetch + diff, ongoing from first collection | Property-level |
 
-Two further tables enrich every change with real-world permission/role context: `permissions` (1,036 scopes scraped from [Merill's Graph Permissions Explorer](https://graphpermissions.merill.net/permission/)) and `roles` (135 Entra built-in roles and their `microsoft.directory/*` actions, from the [Microsoft Learn permissions reference](https://learn.microsoft.com/en-us/entra/identity/role-based-access-control/permissions-reference)), cross-referenced into `role_permission_map`.
+Two further tables enrich every change with real-world permission/role context: `permissions` (about 1,100 scopes scraped from [Merill's Graph Permissions Explorer](https://graphpermissions.merill.net/permission/)) and `roles` (about 135 Entra built-in roles and their `microsoft.directory/*` actions, from the [Microsoft Learn permissions reference](https://learn.microsoft.com/en-us/entra/identity/role-based-access-control/permissions-reference)), cross-referenced into `role_permission_map`.
 
 ## Quick start (npx)
 
@@ -59,8 +59,8 @@ npm run measure # optional: each tool's response size against your database
 npm run seed                # one-off: import changes.entra.ms's ~1,600 historical records
 npm run backfill            # re-runnable: scrape the official changelog for the 8 IAM families
 npm run collect             # fetch v1.0 + beta $metadata, establish today's baseline snapshot
-npm run collect-permissions # re-runnable, ~9 min: scrape ~1,036 Graph permission pages
-npm run collect-roles       # re-runnable, ~1 min: scrape 135 Entra built-in roles + actions
+npm run collect-permissions # re-runnable, ~9 min: scrape ~1,100 Graph permission pages
+npm run collect-roles       # re-runnable, ~1 min: scrape ~135 Entra built-in roles + actions
 npm run build-role-map      # re-runnable: cross-reference roles <-> permissions (see limitations)
 ```
 
@@ -101,7 +101,7 @@ When developing, point the client at your build and local DB instead of the npm 
 ```
 
 `GRAPH_ATLAS_DB` points the server at an explicit DB file. Without it, the server looks for
-`~/.graph-atlas-mcp/graph-atlas.db` (auto-downloaded from the latest GitHub Release), then
+`~/.graph-atlas-mcp/graph-atlas.db` (auto-downloaded from the newest data release), then
 falls back to `./graph-atlas.db` in the current working directory.
 
 ## Tools
@@ -141,8 +141,9 @@ says so:
   one. `search_changes` does the same without a total, which a ranked search doesn't have:
   it ranks its best 500 matches, every page is a slice of that one ranking, and `capped_at`
   on the last page means there were more — refine the query to reach them.
-  When a page is only part of the result, an `overview` (counts by change kind, the date
-  range, the busiest objects) describes all of it.
+  When a page of `get_recent_changes` or `get_object_history` is only part of the result,
+  an `overview` (counts by change kind, the date range, the busiest objects) describes all
+  of it.
 - **List rows are summaries.** They carry every field of a change except the CSDL diff,
   with `raw_diff_chars` in its place. Long values are clipped and flagged
   (`old_value_truncated`).
@@ -182,10 +183,13 @@ ported from [EntraPulse Polyarchy](https://github.com/darrenjrobinson/entrapulse
   re-expands instantly from cache with **zero repeat tool calls**. *Reset* clears the canvas but
   keeps the cache.
 - **Search** — the toolbar search box (backed by `search_schema_objects`) matches entity types,
-  permissions, and roles by name and flips focus to your pick.
+  permissions, and roles by name and flips focus to your pick. Entity types are looked up in
+  the endpoint selected in the toolbar, so a beta-only type is found with beta selected.
 - **Detail panel** — per-kind fields (properties/navigations/changes for entities, split
   app/delegated consent + description for permissions, blast radius/published actions/template id
-  for roles), plus an in-panel change-history timeline (backed by `get_node_timeline`).
+  for roles), plus an in-panel change-history timeline (backed by `get_node_timeline`):
+  *History* loads it for the change window chosen in the toolbar and says so when there is
+  nothing in that window, and *Refresh history* fetches it again after the window changes.
 - **Hop rings** — the focus sits at the centre and every hop from it gets its own ring, so
   distance from the focus is a position as well as a colour. Flipping focus re-rings the graph
   in place around the new one; nodes fade in and out and tween their size and colour instead of
@@ -293,12 +297,14 @@ Real bugs caught and fixed while building this:
    in `snapshots/v1.0/` and `snapshots/beta/` (committed to the repo as the audit trail).
 4. Detected changes are inserted into `graph-atlas.db` with `source = 'self'`; if any changes
    were found, `scripts/create-release.js` publishes an updated GitHub Release.
-5. MCP clients auto-download the latest release on startup if newer than their local cache.
+5. MCP clients auto-download the newest data release on startup if it is newer than their
+   local cache. Data releases are the calendar-tagged ones (`v2026.12.11`); the semver-tagged
+   releases are the npm server and carry no database.
 
 ## Known limitations
 
-- **Keyword search** uses `LIKE`-based matching, not real BM25 — Node's bundled `node:sqlite`
-  doesn't ship the FTS5 extension. Ranking is a simple term-coverage/frequency heuristic.
+- **Keyword search** uses `LIKE`-based matching, not real BM25 — the server builds no
+  full-text index. Ranking is a simple term-coverage/frequency heuristic.
 - **Semantic search** requires `OPENAI_API_KEY`; vector storage uses [sqlite-vec](https://github.com/asg017/sqlite-vec) (bundled, no external vector DB).
 - **`$metadata` diffing** covers schema-level changes only — not behavioral, permission, or
   endpoint-level changes that don't show up in the CSDL itself.
