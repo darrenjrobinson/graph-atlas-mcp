@@ -49,15 +49,62 @@ export function findRoleIncludes(markdown) {
   return map;
 }
 
+/**
+ * The RBAC actions in a role's detail page: the first cells of its first actions table.
+ *
+ * The header's first cell is "Actions" on all but one page; Tenant Governance Administrator's
+ * is "Actions and operations", and matching the header exactly stored that privileged role
+ * with no actions at all. So the cell only has to start with "Actions", and spacing is free.
+ *
+ * Only cells that are one token are actions. The same table can carry operations described
+ * in prose ("Create service principals (application-scoped)"), which are not RBAC actions and
+ * have nothing to match against a permission.
+ *
+ * Only the first table is read, on purpose. Application Developer has a second, under "Owned
+ * application registrations", listing what the role can do to app registrations the user
+ * owns. A role's actions are stored with no scope, so adding those would say the role can
+ * update and delete every application. (Virtual Visits Administrator's second table repeats
+ * its first.)
+ */
 export function parseActionsTable(markdown) {
-  const tableMatch = markdown.match(/> \| Actions \| Description \|\n> \| --- \| --- \|\n([\s\S]*?)(?:\n\n|$)/);
+  const tableMatch = markdown
+    .replace(/\r\n/g, '\n')
+    .match(/^> *\| *Actions[^|\n]*\| *Description *\| *\n> *\|[ :-]+\|[ :-]+\| *\n([\s\S]*?)(?:\n[ \t]*\n|(?![\s\S]))/m);
   if (!tableMatch) return [];
   const actions = [];
   for (const line of tableMatch[1].split('\n')) {
-    const m = line.match(/^> \| (\S+) \| (.+) \|$/);
-    if (m) actions.push(m[1].trim());
+    const m = line.match(/^> *\| *(\S+) *\|.*\| *$/);
+    if (m) actions.push(m[1]);
   }
   return actions;
+}
+
+/**
+ * Whether a detail page has a table at all. A page with a table and no parsed actions is a
+ * page this parser has stopped understanding, which is different from a role that publishes
+ * no actions (the Purview Workload Content roles have no table).
+ */
+export function hasTable(markdown) {
+  return /^> *\|[ :-]+\|/m.test(markdown);
+}
+
+/**
+ * Store one role. `actions` is the list read this run, or null when it could not be read
+ * (the page failed to download, or has a table no actions were parsed from). Then everything
+ * else is refreshed and the actions already stored are left alone: an empty list is a claim
+ * that the role publishes none, and the server labels such a role "managed outside Entra".
+ */
+export function saveRole(db, role, actions, collectedAt) {
+  db.prepare(`
+    INSERT INTO roles (role_name, template_id, description, is_privileged, actions, collected_at)
+    VALUES (?, ?, ?, ?, ?, ?)
+    ON CONFLICT(template_id) DO UPDATE SET
+      role_name = excluded.role_name,
+      description = excluded.description,
+      is_privileged = excluded.is_privileged,
+      ${actions === null ? '' : 'actions = excluded.actions,'}
+      collected_at = excluded.collected_at
+  `).run(role.role_name, role.template_id, role.description, role.is_privileged, JSON.stringify(actions ?? []), collectedAt);
 }
 
 async function main() {
@@ -71,36 +118,33 @@ async function main() {
   console.log(`Found ${summaryRows.length} roles, ${includeMap.size} with linked action detail pages.`);
 
   const db = openDb(DatabaseSync, DB_PATH);
-  const upsertStmt = db.prepare(`
-    INSERT INTO roles (role_name, template_id, description, is_privileged, actions, collected_at)
-    VALUES (?, ?, ?, ?, ?, ?)
-    ON CONFLICT(template_id) DO UPDATE SET
-      role_name = excluded.role_name,
-      description = excluded.description,
-      is_privileged = excluded.is_privileged,
-      actions = excluded.actions,
-      collected_at = excluded.collected_at
-  `);
-
   const collectedAt = new Date().toISOString();
   let done = 0;
   let failed = 0;
+  const unparsed = [];
 
   for (const role of summaryRows) {
     const includeFile = includeMap.get(role.role_name);
     let actions = [];
+    let actionsKnown = true;
     if (includeFile) {
       try {
         const res = await fetchWithRetry(`${INCLUDE_BASE_URL}${includeFile}`);
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        actions = parseActionsTable(await res.text());
+        const detail = await res.text();
+        actions = parseActionsTable(detail);
+        if (actions.length === 0 && hasTable(detail)) {
+          actionsKnown = false;
+          unparsed.push(`${role.role_name} (${includeFile})`);
+        }
       } catch (err) {
         console.error(`  ${role.role_name} action detail failed: ${err.message}`);
+        actionsKnown = false;
         failed++;
       }
     }
 
-    upsertStmt.run(role.role_name, role.template_id, role.description, role.is_privileged, JSON.stringify(actions), collectedAt);
+    saveRole(db, role, actionsKnown ? actions : null, collectedAt);
     done++;
     if (done % 25 === 0) console.log(`  ${done}/${summaryRows.length}`);
     await sleep(RATE_LIMIT_MS);
@@ -108,6 +152,15 @@ async function main() {
 
   console.log(`\nDone. Collected ${done} roles (${failed} action-detail fetches failed).`);
   db.close();
+
+  if (unparsed.length > 0) {
+    console.error(
+      `\n${unparsed.length} role page(s) have a table that parseActionsTable() read no actions from. Their stored ` +
+        `actions were left as they were. The page layout has probably changed:\n  ${unparsed.join('\n  ')}`,
+    );
+  }
+  // Either way the database now holds roles whose actions are not from this run.
+  if (unparsed.length > 0 || failed > 0) process.exitCode = 1;
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
