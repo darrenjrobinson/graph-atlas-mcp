@@ -179,12 +179,23 @@ export async function readRoleActions(includeFile, fetchPage) {
 }
 
 /**
- * Store one role. `actions` is the list read this run, or null when it could not be read
- * (the page failed to download, or has a table no actions were parsed from). Then everything
- * else is refreshed and the actions already stored are left alone: an empty list is a claim
- * that the role publishes none, and the server labels such a role "managed outside Entra".
+ * Store one role, and say whether a row was written. `actions` is the list read this run, or
+ * null when it could not be read (see readRoleActions).
+ *
+ * With null, nothing is claimed about the role's actions. A role already stored keeps its
+ * actions and their `collected_at`, and takes the name, description and privileged flag just
+ * read from the summary table. A role not yet stored is not added: there is no list to give
+ * it, and an empty one is a claim that it publishes none, which the server would repeat as
+ * "no published actions — managed outside Entra" and the role map would build on. It is
+ * added by the first run that can read its page.
  */
 export function saveRole(db, role, actions, collectedAt) {
+  if (actions === null) {
+    const { changes } = db
+      .prepare('UPDATE roles SET role_name = ?, description = ?, is_privileged = ? WHERE template_id = ?')
+      .run(role.role_name, role.description, role.is_privileged, role.template_id);
+    return Number(changes) > 0;
+  }
   db.prepare(`
     INSERT INTO roles (role_name, template_id, description, is_privileged, actions, collected_at)
     VALUES (?, ?, ?, ?, ?, ?)
@@ -192,9 +203,10 @@ export function saveRole(db, role, actions, collectedAt) {
       role_name = excluded.role_name,
       description = excluded.description,
       is_privileged = excluded.is_privileged,
-      ${actions === null ? '' : 'actions = excluded.actions,'}
+      actions = excluded.actions,
       collected_at = excluded.collected_at
-  `).run(role.role_name, role.template_id, role.description, role.is_privileged, JSON.stringify(actions ?? []), collectedAt);
+  `).run(role.role_name, role.template_id, role.description, role.is_privileged, JSON.stringify(actions), collectedAt);
+  return true;
 }
 
 async function main() {
@@ -213,6 +225,7 @@ async function main() {
   let failed = 0;
   const unparsed = [];
   const unlinked = [];
+  const notAdded = [];
 
   const fetchPage = async (includeFile) => {
     const res = await fetchWithRetry(`${INCLUDE_BASE_URL}${includeFile}`);
@@ -230,14 +243,15 @@ async function main() {
       failed++;
     }
 
-    // null actions: not read this run, so the stored ones are left alone
-    saveRole(db, role, actions, collectedAt);
-    done++;
-    if (done % 25 === 0) console.log(`  ${done}/${summaryRows.length}`);
+    // null actions: not read this run. A stored role keeps the ones it has; a new one waits.
+    if (saveRole(db, role, actions, collectedAt)) done++;
+    else notAdded.push(role.role_name);
+    const seen = done + notAdded.length;
+    if (seen % 25 === 0) console.log(`  ${seen}/${summaryRows.length}`);
     await sleep(RATE_LIMIT_MS);
   }
 
-  console.log(`\nDone. Collected ${done} roles (${failed} action-detail fetches failed).`);
+  console.log(`\nDone. Stored ${done} of ${summaryRows.length} roles (${failed} action-detail fetches failed).`);
   db.close();
 
   if (unparsed.length > 0) {
@@ -252,7 +266,14 @@ async function main() {
         `the same name, so their actions were not read and the stored ones were left as they were:\n  ${unlinked.join('\n  ')}`,
     );
   }
-  // In each case the database now holds roles whose actions are not from this run.
+  if (notAdded.length > 0) {
+    console.error(
+      `\n${notAdded.length} role(s) the database does not have yet were not added. Their actions could not be read, ` +
+        `and a role stored with no actions reads as one that publishes none:\n  ${notAdded.join('\n  ')}`,
+    );
+  }
+  // In each case the database now holds roles whose actions are not from this run, or lacks
+  // a role outright.
   if (unparsed.length > 0 || unlinked.length > 0 || failed > 0) process.exitCode = 1;
 }
 

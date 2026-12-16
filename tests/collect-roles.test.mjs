@@ -206,28 +206,43 @@ test('actions are only what a fetched and understood page says', async () => {
 test('a role whose actions could not be read keeps the ones it had', () => {
   const db = new DatabaseSync(':memory:');
   db.exec(SCHEMA_SQL);
-  const stored = (id) => db.prepare('SELECT role_name, description, actions, collected_at FROM roles WHERE template_id = ?').get(id);
-  const role = { role_name: 'Widget Administrator', template_id: '00000000-0000-0000-0000-000000000001', description: 'Manages widgets.', is_privileged: 1 };
+  const stored = (id) => db.prepare('SELECT role_name, description, is_privileged, actions, collected_at FROM roles WHERE template_id = ?').get(id);
+  const role = { role_name: 'Widget Administrator', template_id: '00000000-0000-0000-0000-000000000001', description: 'Manages widgets.', is_privileged: 0 };
 
-  saveRole(db, role, ['microsoft.directory/widgets/create'], '2026-10-22T00:00:00Z');
+  assert.equal(saveRole(db, role, ['microsoft.directory/widgets/create'], '2026-10-22T00:00:00Z'), true);
   assert.equal(stored(role.template_id).actions, '["microsoft.directory/widgets/create"]');
 
-  // unread this run: the description and date move on, the actions stay
-  saveRole(db, { ...role, description: 'Manages all widgets.' }, null, '2026-12-16T00:00:00Z');
+  // unread this run: what the summary table said moves on; the actions stay, and so does
+  // the date, which is the date they were read
+  assert.equal(saveRole(db, { ...role, description: 'Manages all widgets.', is_privileged: 1 }, null, '2026-12-16T00:00:00Z'), true);
   assert.deepEqual({ ...stored(role.template_id) }, {
     role_name: 'Widget Administrator',
     description: 'Manages all widgets.',
+    is_privileged: 1,
     actions: '["microsoft.directory/widgets/create"]',
-    collected_at: '2026-12-16T00:00:00Z',
+    collected_at: '2026-10-22T00:00:00Z',
   });
 
-  // read, and found to publish none: that is stored
-  saveRole(db, role, [], '2026-12-17T00:00:00Z');
-  assert.equal(stored(role.template_id).actions, '[]');
+  // read, and found to publish none: that is stored, and dated
+  assert.equal(saveRole(db, role, [], '2026-12-17T00:00:00Z'), true);
+  assert.deepEqual([stored(role.template_id).actions, stored(role.template_id).collected_at], ['[]', '2026-12-17T00:00:00Z']);
+});
 
-  // a role first seen in a run that could not read it has nothing to keep
-  const fresh = { ...role, role_name: 'Gadget Reader', template_id: '00000000-0000-0000-0000-000000000002' };
-  saveRole(db, fresh, null, '2026-12-17T00:00:00Z');
-  assert.equal(stored(fresh.template_id).actions, '[]');
-  assert.equal(db.prepare('SELECT COUNT(*) AS c FROM roles').get().c, 2);
+test('a role first seen in a run that could not read it is not added', () => {
+  const db = new DatabaseSync(':memory:');
+  db.exec(SCHEMA_SQL);
+  const count = () => db.prepare('SELECT COUNT(*) AS c FROM roles').get().c;
+  const fresh = { role_name: 'Gadget Reader', template_id: '00000000-0000-0000-0000-000000000002', description: 'Reads gadgets.', is_privileged: 0 };
+
+  // nothing to keep and nothing read: a row with no actions would say it publishes none
+  assert.equal(saveRole(db, fresh, null, '2026-12-17T00:00:00Z'), false);
+  assert.equal(count(), 0);
+
+  // the first run that reads its page adds it
+  assert.equal(saveRole(db, fresh, ['microsoft.directory/gadgets/standard/read'], '2026-12-18T00:00:00Z'), true);
+  assert.deepEqual([count(), db.prepare('SELECT actions FROM roles').get().actions], [1, '["microsoft.directory/gadgets/standard/read"]']);
+
+  // a role that really publishes none is added as such
+  assert.equal(saveRole(db, { ...fresh, role_name: 'Purview Thing', template_id: '00000000-0000-0000-0000-000000000003' }, [], '2026-12-18T00:00:00Z'), true);
+  assert.equal(count(), 2);
 });
