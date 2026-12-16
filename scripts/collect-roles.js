@@ -34,50 +34,75 @@ export function parseRoleSummaryTable(markdown) {
 }
 
 export function findRoleIncludes(markdown) {
-  // Maps role name -> include filename, in document order (each "## Role Name" heading is
-  // immediately followed by its [!INCLUDE [slug](includes/slug.md)] directive).
+  // Maps role name -> include filename. Each "## Role Name" heading is followed by its
+  // [!INCLUDE [slug](includes/slug.md)] directive, and the directive is looked for in that
+  // heading's own section only. Searching a fixed distance past the heading would hand a role
+  // whose directive is missing the next role's page, and store that role's actions under it.
+  // A section with several directives does not say which is the role's, and maps to none.
   const map = new Map();
-  const headingRe = /^## (.+)$/gm;
-  let match;
-  while ((match = headingRe.exec(markdown))) {
+  const headings = [...markdown.matchAll(/^## (.+)$/gm)];
+  headings.forEach((match, i) => {
     const roleName = match[1].trim();
-    if (roleName === 'All roles') continue;
-    const rest = markdown.slice(match.index, match.index + 400);
-    const includeMatch = rest.match(/\[!INCLUDE \[[^\]]+\]\(includes\/([^)]+)\)\]/);
-    if (includeMatch) map.set(roleName, includeMatch[1]);
-  }
+    if (roleName === 'All roles') return;
+    const section = markdown.slice(match.index, i + 1 < headings.length ? headings[i + 1].index : markdown.length);
+    const includes = [...section.matchAll(/\[!INCLUDE \[[^\]]+\]\(includes\/([^)]+)\)\]/g)];
+    if (includes.length === 1) map.set(roleName, includes[0][1]);
+  });
   return map;
 }
 
-/** The cells of one table line, in a block quote or not, with or without the outer pipes. */
+/** A line with any block-quote markers and the space round it taken off. */
+const unquoted = (line) => line.replace(/^\s*(?:>\s*)*/, '').trim();
+
+/** The cells of one table line, with or without the outer pipes; null if it has no column separator. */
 function tableCells(line) {
-  let text = line.replace(/^\s*(?:>\s*)*/, '').trim();
-  if (!/(?<!\\)\|/.test(text)) return null; // no column separator: not a table line
+  let text = unquoted(line);
+  if (!/(?<!\\)\|/.test(text)) return null;
   if (text.startsWith('|')) text = text.slice(1);
   if (/(?<!\\)\|$/.test(text)) text = text.slice(0, -1);
   return text.split(/(?<!\\)\|/).map((cell) => cell.trim());
 }
 
+function startsTable(lines, i) {
+  if (i + 1 >= lines.length) return false;
+  const header = tableCells(lines[i]);
+  const delimiter = tableCells(lines[i + 1]);
+  return Boolean(header && delimiter && header.length === delimiter.length && delimiter.every((cell) => /^:?-+:?$/.test(cell)));
+}
+
 /**
- * The first Markdown table in a page: its header cells and its rows' cells, or null when
- * the page has no table. A table is a header line followed by a delimiter line (`--- | ---`)
- * with as many cells; it ends at the first line that is not a table line. Found by shape, so
- * a table Microsoft stops wrapping in a block quote is still a table.
+ * The first Markdown table in a page: its header cells, its rows' cells and whether it ended
+ * cleanly, or null when the page has no table. A table is a header line followed by a
+ * delimiter line (`--- | ---`) with as many cells, in a block quote or not: found by shape,
+ * so a table Microsoft stops wrapping in a block quote is still a table.
+ *
+ * It ends at a blank line or the end of the page, which is how every table on the published
+ * pages ends. `clean` is false when that cannot be told from the rows carrying on:
+ *
+ *   - A line of several words with no pipe in it, straight after a row. Markdown reads that
+ *     as one more row; it is as likely a heading or a paragraph set against the table.
+ *   - Rows that resume after the blank line with no header of their own: a table cut in two.
+ *
+ * Either way the rows read so far may be only some of the table, and a caller that stored
+ * them would be storing a partial list as the whole. (A single word with no pipe is a row
+ * with an empty second cell, and is returned as one.)
  */
 export function firstTable(markdown) {
   const lines = markdown.replace(/\r\n/g, '\n').split('\n');
   for (let i = 0; i + 1 < lines.length; i++) {
-    const header = tableCells(lines[i]);
-    const delimiter = tableCells(lines[i + 1]);
-    if (!header || !delimiter || header.length !== delimiter.length) continue;
-    if (!delimiter.every((cell) => /^:?-+:?$/.test(cell))) continue;
+    if (!startsTable(lines, i)) continue;
     const rows = [];
-    for (let j = i + 2; j < lines.length; j++) {
+    let clean = true;
+    let j = i + 2;
+    for (; j < lines.length && unquoted(lines[j]) !== ''; j++) {
       const cells = tableCells(lines[j]);
-      if (!cells) break;
-      rows.push(cells);
+      if (cells) rows.push(cells);
+      else if (/\s/.test(unquoted(lines[j]))) clean = false;
+      else rows.push([unquoted(lines[j])]);
     }
-    return { header, rows };
+    while (j < lines.length && unquoted(lines[j]) === '') j++;
+    if (j < lines.length && tableCells(lines[j]) && !startsTable(lines, j)) clean = false;
+    return { header: tableCells(lines[i]), rows, clean };
   }
   return null;
 }
@@ -94,9 +119,9 @@ const GENERATED_MARKER = '<!-- autogenerated content starts here -->';
  *
  *   - [] when the generated part of the page is empty: the role publishes no actions (the
  *     Purview Workload Content roles, whose permissions are managed in Microsoft Purview).
- *   - null when the page could not be read: it has no generated part, or that part holds
- *     something other than an actions table. That is not "no actions", and the caller must
- *     not store it as such.
+ *   - null when the page could not be read: it has no generated part, that part holds
+ *     something other than an actions table, or the table does not end cleanly (see
+ *     firstTable). That is not "no actions", and the caller must not store it as such.
  *
  * What is read is the first table after the marker, and only if it is the actions table:
  * its first header cell starts with "Actions". ("Actions" on all but one page; Tenant
@@ -122,7 +147,7 @@ export function parseActionsTable(markdown) {
   if (generated.trim() === '') return [];
 
   const table = firstTable(generated);
-  if (!table || !/^actions\b/i.test(table.header[0])) return null;
+  if (!table || !table.clean || !/^actions\b/i.test(table.header[0])) return null;
 
   const actions = [];
   for (const [cell] of table.rows) {
@@ -131,6 +156,26 @@ export function parseActionsTable(markdown) {
     actions.push(cell);
   }
   return actions.length > 0 ? actions : null;
+}
+
+/**
+ * One role's actions for this run: `actions` as parseActionsTable gives them, or null with
+ * the `problem` that kept them from being read. null is where a role starts, and only a page
+ * that was fetched and understood changes it:
+ *
+ *   - 'unlinked': the reference links no detail page for the role. Nothing was read about
+ *     its actions, which is not the same as reading that it has none.
+ *   - 'failed': the page could not be fetched (`error` says why).
+ *   - 'unparsed': the page is not laid out as parseActionsTable expects.
+ */
+export async function readRoleActions(includeFile, fetchPage) {
+  if (!includeFile) return { actions: null, problem: 'unlinked' };
+  try {
+    const actions = parseActionsTable(await fetchPage(includeFile));
+    return actions === null ? { actions, problem: 'unparsed' } : { actions };
+  } catch (err) {
+    return { actions: null, problem: 'failed', error: err.message };
+  }
 }
 
 /**
@@ -167,24 +212,25 @@ async function main() {
   let done = 0;
   let failed = 0;
   const unparsed = [];
+  const unlinked = [];
+
+  const fetchPage = async (includeFile) => {
+    const res = await fetchWithRetry(`${INCLUDE_BASE_URL}${includeFile}`);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return res.text();
+  };
 
   for (const role of summaryRows) {
     const includeFile = includeMap.get(role.role_name);
-    // null: not read this run, so saveRole leaves the stored actions alone
-    let actions = [];
-    if (includeFile) {
-      try {
-        const res = await fetchWithRetry(`${INCLUDE_BASE_URL}${includeFile}`);
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        actions = parseActionsTable(await res.text());
-        if (actions === null) unparsed.push(`${role.role_name} (${includeFile})`);
-      } catch (err) {
-        console.error(`  ${role.role_name} action detail failed: ${err.message}`);
-        actions = null;
-        failed++;
-      }
+    const { actions, problem, error } = await readRoleActions(includeFile, fetchPage);
+    if (problem === 'unlinked') unlinked.push(role.role_name);
+    if (problem === 'unparsed') unparsed.push(`${role.role_name} (${includeFile})`);
+    if (problem === 'failed') {
+      console.error(`  ${role.role_name} action detail failed: ${error}`);
+      failed++;
     }
 
+    // null actions: not read this run, so the stored ones are left alone
     saveRole(db, role, actions, collectedAt);
     done++;
     if (done % 25 === 0) console.log(`  ${done}/${summaryRows.length}`);
@@ -200,8 +246,14 @@ async function main() {
         `and the stored ones were left as they were:\n  ${unparsed.join('\n  ')}`,
     );
   }
-  // Either way the database now holds roles whose actions are not from this run.
-  if (unparsed.length > 0 || failed > 0) process.exitCode = 1;
+  if (unlinked.length > 0) {
+    console.error(
+      `\n${unlinked.length} role(s) in the summary table have no detail page of their own linked under a heading of ` +
+        `the same name, so their actions were not read and the stored ones were left as they were:\n  ${unlinked.join('\n  ')}`,
+    );
+  }
+  // In each case the database now holds roles whose actions are not from this run.
+  if (unparsed.length > 0 || unlinked.length > 0 || failed > 0) process.exitCode = 1;
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
