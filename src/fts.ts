@@ -185,13 +185,18 @@ const states = new WeakMap<DatabaseSync, IndexState>();
  * Changes when the changes table may have. The server's own connection is read-only, but the
  * file is not frozen: a local database is in WAL mode so the collectors can write to it while
  * a server has it open, and the server then reads the new rows on its next query. data_version
- * moves on any commit from another connection; the count and newest id cover a connection
- * that writes to its own database, which is how the tests use it.
+ * moves on any commit from another connection; total_changes() counts the rows this connection
+ * has itself written, which is how the tests use it.
+ *
+ * This runs before every search, so neither reads the table: counting its rows did, a scan as
+ * long as the whole history to learn that nothing had changed. Both are counters SQLite keeps
+ * anyway. They move for a write to any table, not just changes — a rebuild that was not needed
+ * costs a fraction of a second, and only while something is writing.
  */
 function signature(db: DatabaseSync): string {
-  const { n, newest } = db.prepare('SELECT COUNT(*) AS n, MAX(id) AS newest FROM changes').get() as { n: number; newest: number | null };
+  const { writes } = db.prepare('SELECT total_changes() AS writes').get() as { writes: number };
   const { data_version: version } = db.prepare('PRAGMA data_version').get() as { data_version: number };
-  return `${n}:${newest}:${version}`;
+  return `${writes}:${version}`;
 }
 
 // Stems are asked for once per distinct query word; this only stops the memo growing for ever.

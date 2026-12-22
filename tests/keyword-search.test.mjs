@@ -9,6 +9,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { SCHEMA_SQL } from '../scripts/schema.js';
 import { keywordSearch, likeSearch } from '../dist/search.js';
 import { buildMatchQuery, expandIdentifiers, recoverCase, splitIdentifier, warmKeywordIndex } from '../dist/fts.js';
@@ -293,14 +296,52 @@ test('a change added after the index was built is found', () => {
   const live = new DatabaseSync(':memory:');
   live.exec(SCHEMA_SQL);
   const add = adder(live);
-  add.collected('group', 'disableNesting');
+  const first = add.collected('group', 'disableNesting');
   assert.deepEqual(warmKeywordIndex(live).rows, 1);
   assert.deepEqual(keywordSearch(live, 'passkey'), []);
 
-  // A local database is written by the collectors while the server has it open.
+  // Each search below also matches the first row. A stale index would answer with that row
+  // alone; searching for the new word by itself proves nothing, because an index that finds
+  // nothing hands over to the substring scan, which reads the table and finds it.
   const added = add.collected('fido2AuthenticationMethod', 'passkeyType');
-  assert.deepEqual(idsOf(keywordSearch(live, 'passkey')), [added]);
+  assert.deepEqual(idsOf(keywordSearch(live, 'nesting passkey')).sort(), [first, added]);
   assert.equal(warmKeywordIndex(live).rows, 2);
+
+  // And a change rewritten in place, which leaves the row count and the newest id as they were.
+  live.prepare('UPDATE changes SET description = ? WHERE id = ?').run('added a phishing-resistant credential', added);
+  assert.deepEqual(idsOf(keywordSearch(live, 'nesting phishing')).sort(), [first, added]);
+
+  // Nothing written since: the index is the one already built, not a new one.
+  const before = warmKeywordIndex(live);
+  keywordSearch(live, 'passkey');
+  assert.equal(warmKeywordIndex(live).buildMs, before.buildMs);
+});
+
+test('a change committed by another connection is found, as when a collector writes under a running server', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'graph-atlas-fts-'));
+  const file = join(dir, 'graph-atlas.db');
+  const writer = new DatabaseSync(file);
+  writer.exec('PRAGMA journal_mode = WAL');
+  writer.exec(SCHEMA_SQL);
+  const add = adder(writer);
+  const first = add.collected('group', 'disableNesting');
+  // The server's connection: read-only, so it never writes a row of its own.
+  const server = new DatabaseSync(file, { readOnly: true });
+  t.after(() => {
+    server.close();
+    writer.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  assert.equal(warmKeywordIndex(server).rows, 1);
+  assert.deepEqual(keywordSearch(server, 'passkey'), []);
+
+  const added = add.collected('fido2AuthenticationMethod', 'passkeyType');
+  assert.deepEqual(idsOf(keywordSearch(server, 'nesting passkey')).sort(), [first, added], 'from the index, not the substring scan');
+
+  const before = warmKeywordIndex(server);
+  keywordSearch(server, 'passkey');
+  assert.equal(warmKeywordIndex(server).buildMs, before.buildMs, 'and with no further commit, no further rebuild');
 });
 
 // ---------- fallback ----------
