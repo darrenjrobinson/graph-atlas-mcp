@@ -91,6 +91,9 @@ export function recoverCase(name: string | null | undefined, description: string
   return name;
 }
 
+/** Words that are never searched for on their own: stopwords and single characters. */
+const isIgnored = (lower: string) => lower.length < 2 || STOPWORDS.has(lower);
+
 /**
  * The FTS5 MATCH expression for a query, or '' when the query has nothing to search for.
  *
@@ -99,7 +102,10 @@ export function recoverCase(name: string | null | undefined, description: string
  *
  * - a plain word is searched exactly and as a prefix — an exact hit scores on both;
  * - two plain words in a row are also searched as a phrase, which is what puts
- *   `accessPackage` above `packageAccessEntity` for "access package";
+ *   `accessPackage` above `packageAccessEntity` for "access package". A phrase is a term
+ *   like any other — a row that has it is a match — so it needs one searchable word in it:
+ *   "separation of" is a phrase, "of the" is not, or every query that happened to contain
+ *   it would return the prose that does;
  * - a camelCase word is one name, not several words: it is searched whole, as a prefix, and
  *   as the phrase of its words (which finds it inside a longer name). Its words are not
  *   searched one by one — "auditLogRecordType" is not a search for everything with a "type".
@@ -120,14 +126,15 @@ export function buildMatchQuery(query: string): string {
       previousPlain = null;
       continue;
     }
-    if (previousPlain !== null) phrases.add(`"${previousPlain} ${lower}"`);
+    const ignored = isIgnored(lower);
+    if (previousPlain !== null && !(ignored && isIgnored(previousPlain))) phrases.add(`"${previousPlain} ${lower}"`);
     previousPlain = lower;
-    if (lower.length < 2 || STOPWORDS.has(lower)) continue;
+    if (ignored) continue;
     terms.add(`"${lower}"`);
     if (lower.length >= MIN_PREFIX_CHARS) terms.add(`"${lower}" *`);
   }
 
-  // Phrases only boost: a query of nothing but stopwords is still an empty query.
+  // A phrase needs a word to hang on: with no searchable word at all, the query is empty.
   if (terms.size === 0) return '';
   return [...terms, ...phrases].join(' OR ');
 }
@@ -230,7 +237,10 @@ export function warmKeywordIndex(db: DatabaseSync): { engine: 'fts5' | 'like'; r
 
 export interface FtsHit {
   id: number;
-  /** BM25, turned positive: higher is a better match. */
+  /**
+   * BM25, turned positive: higher is a better match. Never rounded — a word that is in nearly
+   * every row ("added") scores around 0.000003, and those rows still differ from each other.
+   */
   score: number;
 }
 
@@ -259,7 +269,7 @@ export function ftsSearch(db: DatabaseSync, query: string, opts: { endpoint?: st
     params.push(opts.limit);
 
     const hits = index.prepare(sql).all(...params) as Array<{ id: number; bm: number }>;
-    return hits.map((hit) => ({ id: hit.id, score: Math.round(-hit.bm * 1e4) / 1e4 }));
+    return hits.map((hit) => ({ id: hit.id, score: -hit.bm }));
   } catch (err) {
     log(`full-text search failed (${(err as Error).message}) — falling back to LIKE matching`);
     return null;

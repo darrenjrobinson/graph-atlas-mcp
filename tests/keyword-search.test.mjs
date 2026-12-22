@@ -124,6 +124,22 @@ test('a plain word is searched exactly and as a prefix, and neighbours as a phra
     '"separation" OR "separation" * OR "duties" OR "duties" * OR "separation of" OR "of duties"', 'a stopword is not a term, but still part of a phrase');
 });
 
+test('a phrase of nothing but ignored words is not searched for', () => {
+  // "of the" as a term of its own made every row whose prose contains it a match for any
+  // query that did, whatever else the query asked for.
+  assert.equal(buildMatchQuery('of the zxqv'), '"zxqv" OR "zxqv" * OR "the zxqv"');
+  assert.equal(buildMatchQuery('members of a group'), '"members" OR "members" * OR "group" OR "group" * OR "members of" OR "a group"');
+  assert.equal(buildMatchQuery('is a of the'), '');
+
+  const prose = new DatabaseSync(':memory:');
+  prose.exec(SCHEMA_SQL);
+  const add = adder(prose);
+  const row = add.changelog('group', '[Groups] Added the members of the group to the response of the list operation.');
+  for (let i = 0; i < 10; i++) add.collected(`widgetKind${i}`, null);
+  assert.deepEqual(keywordSearch(prose, 'of the zxqv'), [], 'nothing matches zxqv, so nothing is found');
+  assert.deepEqual(idsOf(keywordSearch(prose, 'members of the group')), [row], 'and the stopwords do not get in the way of a real match');
+});
+
 test('a camelCase word is searched as one name, not word by word', () => {
   assert.equal(buildMatchQuery('auditLogRecordType'), '"auditlogrecordtype" OR "auditlogrecordtype" * OR "audit log record type"');
   assert.equal(buildMatchQuery('educationClass members'),
@@ -216,6 +232,15 @@ test('rows are summary rows with a positive score, best first', () => {
     assert.ok(!('raw_diff' in row) && 'raw_diff_chars' in row && 'snapshot_date' in row);
     assert.ok(row.score > 0);
   }
+  assert.deepEqual(rows.map((row) => row.score), rows.map((row) => row.score).sort((a, b) => b - a));
+});
+
+test('a word in nearly every row still scores above zero', () => {
+  // BM25 gives such a word almost no weight — 0.000003 or so — which four decimal places made 0.
+  const rows = search('added', { limit: 500 });
+  assert.ok(rows.length > 60, 'the fixture has it in nearly every row');
+  for (const row of rows) assert.ok(row.score > 0, `change ${row.id} scored ${row.score}`);
+  assert.ok(rows[0].score < 0.001, 'and the scores really are that small');
   assert.deepEqual(rows.map((row) => row.score), rows.map((row) => row.score).sort((a, b) => b - a));
 });
 
