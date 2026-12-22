@@ -38,6 +38,8 @@ const TOKENIZER = `tokenize = 'porter unicode61'`;
 const COLUMNS = ['object_name', 'property_name', 'description', 'vals', 'meta'] as const;
 const WEIGHTS = [10, 5, 2, 1, 0.5];
 const BM25 = `bm25(change_fts, ${WEIGHTS.join(', ')})`;
+// A score is read by a model, in every row of a response: 12.1074, not 12.107412709141796.
+const SCORE_DIGITS = 6;
 
 /**
  * The words of a camelCase identifier: `accessPackageAssignment` → access, Package, Assignment;
@@ -300,8 +302,9 @@ export function warmKeywordIndex(db: DatabaseSync): { engine: 'fts5' | 'like'; r
 export interface FtsHit {
   id: number;
   /**
-   * BM25, turned positive: higher is a better match. Never rounded — a word that is in nearly
-   * every row ("added") scores around 0.000003, and those rows still differ from each other.
+   * BM25, turned positive: higher is a better match. Rounded to SCORE_DIGITS significant
+   * digits, never to decimal places: a word that is in nearly every row ("added") scores
+   * around 0.000003, which a fixed number of decimals turns into 0 for every row.
    */
   score: number;
 }
@@ -330,7 +333,7 @@ export function ftsSearch(db: DatabaseSync, query: string, opts: { endpoint?: st
     params.push(opts.limit);
 
     const hits = index.prepare(sql).all(...params) as Array<{ id: number; bm: number }>;
-    return hits.map((hit) => ({ id: hit.id, score: -hit.bm }));
+    return hits.map((hit) => ({ id: hit.id, score: Number((-hit.bm).toPrecision(SCORE_DIGITS)) }));
   } catch (err) {
     log(`full-text search failed (${(err as Error).message}) — falling back to LIKE matching`);
     return null;

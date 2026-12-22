@@ -290,6 +290,17 @@ test('a word in nearly every row still scores above zero', () => {
   assert.deepEqual(rows.map((row) => row.score), rows.map((row) => row.score).sort((a, b) => b - a));
 });
 
+test('a score is six significant digits, large or small', () => {
+  const significant = (score) => String(score).replace(/e.*$/, '').replace(/^0\.0*/, '').replace('.', '').length;
+  for (const query of ['access package', 'auditLogRecordType', 'added', 'widget type']) {
+    const rows = search(query);
+    assert.ok(rows.length > 0);
+    for (const row of rows) assert.ok(significant(row.score) <= 6, `${query}: ${row.score}`);
+    assert.deepEqual(rows.map((row) => row.score), rows.map((row) => row.score).sort((a, b) => b - a), 'and rounding never puts a row out of order');
+  }
+  assert.ok(search('access package').some((row) => significant(row.score) === 6), 'not fewer, where there are six to give');
+});
+
 // ---------- the index follows the data ----------
 
 test('a change added after the index was built is found', () => {
