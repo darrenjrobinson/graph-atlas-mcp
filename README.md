@@ -73,7 +73,8 @@ client that already has the file open (e.g. Claude Desktop) without lock content
 ### Optional: semantic search
 
 `search_changes` runs in hybrid (keyword + semantic) mode automatically if `OPENAI_API_KEY`
-is set, and degrades to keyword-only otherwise:
+is set, and degrades to keyword-only otherwise. Keyword search needs no setup: its index is
+built in memory from the database each time the server starts.
 
 ```bash
 export OPENAI_API_KEY=sk-...
@@ -108,7 +109,7 @@ falls back to `./graph-atlas.db` in the current working directory.
 
 | Tool | Purpose |
 |---|---|
-| `search_changes` | Natural-language or keyword search across all sources. Hybrid (keyword + semantic via Reciprocal Rank Fusion) when an OpenAI key is configured, keyword-only otherwise. |
+| `search_changes` | Natural-language or keyword search across all sources. Hybrid (BM25 keyword + semantic, fused by Reciprocal Rank Fusion) when an OpenAI key is configured, keyword-only otherwise. |
 | `get_recent_changes` | Structured query — filter by date, endpoint, object type/name, change kind, source. Paged, newest first. |
 | `get_object_history` | Change history for one object (e.g. `group`, `accessPackage`), oldest to newest (or `order: "desc"`). Paged. Matches case-insensitively across sources. |
 | `get_change_detail` | Full detail for a single change record: the CSDL diff (elements added and removed), related changes from the same day/object, and permission context. |
@@ -303,8 +304,12 @@ Real bugs caught and fixed while building this:
 
 ## Known limitations
 
-- **Keyword search** uses `LIKE`-based matching, not real BM25 — the server builds no
-  full-text index. Ranking is a simple term-coverage/frequency heuristic.
+- **Keyword search** matches words, not meaning. It ranks by BM25 over a full-text index the
+  server builds in memory at startup (about 0.15s for 4,000 changes), reading camelCase names
+  as their words and folding plurals, so "access packages" finds `accessPackage` and "auth"
+  finds `authentication`. It cannot know that "SoD" is separation of duties: that takes
+  semantic search. On a Node whose bundled SQLite has no FTS5 it falls back to `LIKE`
+  matching ranked by term count, and says so on stderr (Node 22.24 and 24 both have FTS5).
 - **Semantic search** requires `OPENAI_API_KEY`; vector storage uses [sqlite-vec](https://github.com/asg017/sqlite-vec) (bundled, no external vector DB).
 - **`$metadata` diffing** covers schema-level changes only — not behavioral, permission, or
   endpoint-level changes that don't show up in the CSDL itself.

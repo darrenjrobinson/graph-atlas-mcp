@@ -1,0 +1,272 @@
+// Keyword search ranks by BM25 over a full-text index (src/fts.ts). These are the rankings the
+// index was tuned against, on rows shaped like the real data: collected rows with a camelCase
+// name and a one-line description that repeats it, and changelog rows with a lowercased name
+// and prose. The case that started it: "access package" has to find accessPackage — one token
+// to plain FTS5 — and has to put it above packageAccessEntity, which has both words too.
+//
+// Runs against the built dist/ (pretest runs tsc) with in-memory databases.
+
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { DatabaseSync } from 'node:sqlite';
+import { SCHEMA_SQL } from '../scripts/schema.js';
+import { keywordSearch, likeSearch } from '../dist/search.js';
+import { buildMatchQuery, expandIdentifiers, recoverCase, splitIdentifier, warmKeywordIndex } from '../dist/fts.js';
+
+// ---------- fixture ----------
+
+const INSERT = `INSERT INTO changes (detected_at, endpoint, object_type, object_name, property_name, change_kind, change_target,
+  old_value, new_value, description, snapshot_date, source) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
+
+function adder(db) {
+  const insert = db.prepare(INSERT);
+  return {
+    /** A collected row: the description is generated from the names, as the collector does. */
+    collected(objectName, propertyName, opts = {}) {
+      const type = opts.type ?? 'EntityType';
+      const kind = opts.kind ?? 'added';
+      const date = opts.date ?? '2026-11-01';
+      const description = propertyName ? `${kind} ${propertyName} on ${objectName} (${type})` : `${kind} ${type} ${objectName}`;
+      const { lastInsertRowid } = insert.run(`${date}T02:00:00Z`, opts.endpoint ?? 'beta', type, objectName, propertyName, kind,
+        propertyName ? 'property' : 'entity_type', null, opts.newValue ?? null, description, date, 'self');
+      return Number(lastInsertRowid);
+    },
+    /** A changelog row: lowercased name, no object type, prose with a category prefix. */
+    changelog(objectName, prose, opts = {}) {
+      const date = opts.date ?? '2026-10-01';
+      const { lastInsertRowid } = insert.run(`${date}T00:00:00Z`, opts.endpoint ?? 'v1.0', null, objectName, null, 'added', 'entity_type',
+        null, null, prose, date, 'backfill-graph-changelog');
+      return Number(lastInsertRowid);
+    },
+  };
+}
+
+function buildDb() {
+  const db = new DatabaseSync(':memory:');
+  db.exec(SCHEMA_SQL);
+  const add = adder(db);
+  const ids = {
+    accessPackage: add.collected('accessPackage', 'uniqueName'),
+    accessPackagePolicy: add.collected('accessPackageAssignmentPolicy', 'expiration', { endpoint: 'v1.0' }),
+    accessPackageSuggestion: add.collected('accessPackageSuggestion', null),
+    accessPackageNav: add.collected('entitlementManagement', 'navProps[accessPackageSuggestions]'),
+    accessPackageSubject: add.changelog('accesspackagesubject',
+      '[Identity and access | Governance] Added the Get and Update methods to the accessPackageSubject resource type so that a subject can be read and its lifecycle changed.'),
+    packageAccessEntity: add.collected('packageAccessEntity', null, { type: 'ComplexType' }),
+    packageVersion: add.collected('copilotPackageRequestInfo', 'packageVersion', { type: 'ComplexType' }),
+    conditionalAccess: add.collected('conditionalAccessPolicy', 'sessionControls', { endpoint: 'v1.0' }),
+    nesting: add.collected('group', 'disableNesting'),
+    ownerless: add.changelog('ownerlessgrouppolicy', '[Groups] Added the ownerlessGroupPolicy resource and related API operations to manage groups that have lost their owners.'),
+    apiUsage: add.collected('apiUsageReportEnablementStatus', null, { type: 'EnumType' }),
+    fido2: add.collected('fido2AuthenticationMethod', 'aaGuid', { endpoint: 'v1.0' }),
+    methodsPolicy: add.collected('authenticationMethodsPolicy', 'policyMigrationState'),
+    oauth: add.collected('oAuth2PermissionGrant', 'expiryTime', { endpoint: 'v1.0' }),
+  };
+  // One object changed many times with the same text, as a large enum is: the scores tie.
+  ids.audit = [
+    add.collected('security.auditLogRecordType', 'value', { type: 'EnumType', date: '2026-11-03' }),
+    add.collected('security.auditLogRecordType', 'value', { type: 'EnumType', date: '2026-11-05' }),
+    add.collected('security.auditLogRecordType', 'value', { type: 'EnumType', date: '2026-11-05' }),
+    add.collected('security.auditLogRecordType', 'value', { type: 'EnumType', date: '2026-11-04' }),
+  ];
+  // Enough ordinary rows that "type" and "added" are what they are in the real data: everywhere.
+  for (let i = 0; i < 60; i++) add.collected(`widgetKind${i}`, i % 3 ? `setting${i}` : null, { endpoint: i % 2 ? 'v1.0' : 'beta' });
+  return { db, ids };
+}
+
+const { db, ids } = buildDb();
+const idsOf = (rows) => rows.map((row) => row.id);
+const search = (query, opts = {}) => keywordSearch(db, query, { limit: 100, ...opts });
+/** Asserts every id in `above` is ranked before every id in `below`. */
+function assertAbove(rows, above, below, message) {
+  const rank = new Map(idsOf(rows).map((id, i) => [id, i]));
+  for (const id of [...above, ...below]) assert.ok(rank.has(id), `${message}: change ${id} was not found at all`);
+  assert.ok(Math.max(...above.map((id) => rank.get(id))) < Math.min(...below.map((id) => rank.get(id))), message);
+}
+
+// ---------- the pieces ----------
+
+test('an identifier splits into its words', () => {
+  assert.deepEqual(splitIdentifier('accessPackageAssignment'), ['access', 'Package', 'Assignment']);
+  assert.deepEqual(splitIdentifier('cloudPCUserSetting'), ['cloud', 'PC', 'User', 'Setting'], 'an acronym is one word');
+  assert.deepEqual(splitIdentifier('fido2AuthenticationMethod'), ['fido2', 'Authentication', 'Method'], 'digits stay with the word before them');
+  assert.deepEqual(splitIdentifier('group'), ['group']);
+  assert.deepEqual(splitIdentifier('DLP'), ['DLP']);
+});
+
+test('a lone letter is never a word', () => {
+  assert.deepEqual(splitIdentifier('eTag'), ['eTag']);
+  assert.deepEqual(splitIdentifier('oAuth2PermissionGrant'), ['oAuth2', 'Permission', 'Grant']);
+  assert.deepEqual(splitIdentifier('b2BRegistrationMetrics'), ['b2B', 'Registration', 'Metrics']);
+  assert.deepEqual(splitIdentifier('iOSDevice'), ['iOS', 'Device']);
+  assert.deepEqual(splitIdentifier('SoD'), ['SoD'], 'so a mixed-case abbreviation in a query stays one word');
+});
+
+test('indexed text keeps each name and adds its words beside it', () => {
+  assert.equal(expandIdentifiers('added uniqueName on accessPackage (EntityType)'),
+    'added uniqueName unique Name on accessPackage access Package (EntityType Entity Type)');
+  assert.equal(expandIdentifiers('security.auditLogRecordType'), 'security.auditLogRecordType audit Log Record Type');
+  assert.equal(expandIdentifiers(null), '');
+});
+
+test('a lowercased name gets its capitals back from the description', () => {
+  assert.equal(recoverCase('accesspackagesubject', 'Added the Get method to the accessPackageSubject resource type.'), 'accessPackageSubject');
+  assert.equal(recoverCase('accesspackagesubject', 'Added a method to the resource.'), 'accesspackagesubject', 'left alone when the prose never spells it');
+  assert.equal(recoverCase('accessPackage', 'the ACCESSPACKAGE resource'), 'accessPackage', 'a name that has capitals is trusted');
+  assert.equal(recoverCase('group', 'the group resource'), 'group');
+  assert.equal(recoverCase(null, 'anything'), '');
+});
+
+test('a plain word is searched exactly and as a prefix, and neighbours as a phrase', () => {
+  assert.equal(buildMatchQuery('access package'), '"access" OR "access" * OR "package" OR "package" * OR "access package"');
+  assert.equal(buildMatchQuery('ID Gov'), '"id" OR "gov" OR "gov" * OR "id gov"', 'two letters are too few for a prefix');
+  assert.equal(buildMatchQuery('separation of duties'),
+    '"separation" OR "separation" * OR "duties" OR "duties" * OR "separation of" OR "of duties"', 'a stopword is not a term, but still part of a phrase');
+});
+
+test('a camelCase word is searched as one name, not word by word', () => {
+  assert.equal(buildMatchQuery('auditLogRecordType'), '"auditlogrecordtype" OR "auditlogrecordtype" * OR "audit log record type"');
+  assert.equal(buildMatchQuery('educationClass members'),
+    '"educationclass" OR "educationclass" * OR "education class" OR "members" OR "members" *', 'and it is not joined to its neighbour');
+});
+
+test('a query with nothing to search for is empty', () => {
+  for (const query of ['', '   ', 'of the', 'a', '?!', '"; DROP TABLE changes; --'.replace(/[a-z]+/gi, '')]) assert.equal(buildMatchQuery(query), '', JSON.stringify(query));
+  assert.deepEqual(search('of the'), []);
+  assert.doesNotThrow(() => search('") OR (x NEAR y) AND *'), 'query syntax in the input is only ever words');
+  assert.ok(buildMatchQuery('word '.repeat(500)).length < 100, 'repeats collapse');
+  assert.ok(buildMatchQuery(Array.from({ length: 500 }, (_, i) => `word${i}`).join(' ')).split(' OR ').length <= 32 * 3, 'and a long query is cut');
+});
+
+// ---------- ranking ----------
+
+test('"access package" finds accessPackage, above a name that only has both words', () => {
+  const rows = search('access package');
+  const accessPackages = [ids.accessPackage, ids.accessPackagePolicy, ids.accessPackageSuggestion, ids.accessPackageNav, ids.accessPackageSubject];
+  assertAbove(rows, accessPackages, [ids.packageAccessEntity], 'every accessPackage change outranks packageAccessEntity');
+  assertAbove(rows, [ids.packageAccessEntity], [ids.packageVersion, ids.conditionalAccess], 'which outranks a change with only one of the words');
+});
+
+test('a changelog row with a lowercased name ranks with the collected rows', () => {
+  // Without recoverCase it matches the phrase in its prose only, and lands below packageAccessEntity.
+  const rows = search('access package');
+  assertAbove(rows, [ids.accessPackageSubject], [ids.packageAccessEntity], 'accesspackagesubject is an access package change');
+});
+
+test('a camelCase query finds the name and the names that contain it, the exact one first', () => {
+  const rows = search('accessPackage');
+  assert.equal(rows[0].id, ids.accessPackage, 'the object called exactly that comes first');
+  assert.deepEqual(idsOf(rows).sort((a, b) => a - b),
+    [ids.accessPackage, ids.accessPackagePolicy, ids.accessPackageSuggestion, ids.accessPackageNav, ids.accessPackageSubject].sort((a, b) => a - b),
+    'and nothing that merely has "access" or "package" in it');
+});
+
+test('a name typed without its capitals still finds the longer names', () => {
+  const found = idsOf(search('accesspackage'));
+  for (const id of [ids.accessPackage, ids.accessPackagePolicy, ids.accessPackageSuggestion, ids.accessPackageSubject]) assert.ok(found.includes(id));
+  assert.ok(!found.includes(ids.packageAccessEntity));
+});
+
+test('a rare word outweighs common ones', () => {
+  assert.equal(search('groups API nesting')[0].id, ids.nesting, 'only one change mentions nesting');
+  assert.equal(search('fido2 type added')[0].id, ids.fido2, '"type" and "added" are in nearly every row');
+});
+
+test('plurals and tenses are folded, and a word finds the words it starts', () => {
+  assert.ok(idsOf(search('policies')).includes(ids.conditionalAccess), 'policies → conditionalAccessPolicy');
+  assert.ok(idsOf(search('nested groups')).includes(ids.nesting), 'nested → disableNesting');
+  const auth = idsOf(search('auth method'));
+  assert.ok(auth.includes(ids.fido2) && auth.includes(ids.methodsPolicy), 'auth → authentication');
+  assert.ok(idsOf(search('oauth2 permission grant')).includes(ids.oauth), 'a lone leading letter does not hide the name');
+});
+
+test('an exact word outranks a word that only starts with it', () => {
+  // "method" is fido2AuthenticationMethod exactly, and only the start of authenticationMethodsPolicy.
+  const db2 = new DatabaseSync(':memory:');
+  db2.exec(SCHEMA_SQL);
+  const add = adder(db2);
+  const exact = add.collected('signInMethod', null);
+  const prefixOnly = add.collected('signInMethodology', null);
+  for (let i = 0; i < 20; i++) add.collected(`widgetKind${i}`, null);
+  assert.deepEqual(idsOf(keywordSearch(db2, 'method')), [exact, prefixOnly]);
+});
+
+test('the endpoint filter is applied before the limit', () => {
+  const all = search('access package');
+  const v1 = search('access package', { endpoint: 'v1.0' });
+  assert.ok(v1.length > 0 && v1.every((row) => row.endpoint === 'v1.0'));
+  assert.deepEqual(idsOf(v1), idsOf(all.filter((row) => row.endpoint === 'v1.0')), 'the same ranking, filtered');
+  assert.deepEqual(idsOf(search('widget', { endpoint: 'beta', limit: 5 })).length, 5, 'a filtered search still fills its page');
+});
+
+test('equal scores are ordered newest first, then by id, and a shorter limit is a prefix', () => {
+  const rows = search('auditLogRecordType');
+  const [first, second, third, fourth] = ids.audit; // dated the 3rd, 5th, 5th, 4th
+  assert.deepEqual(idsOf(rows), [third, second, fourth, first]);
+  assert.equal(new Set(rows.map((row) => row.score)).size, 1, 'the fixture does tie');
+
+  const whole = search('widget type');
+  assert.ok(whole.length > 20);
+  for (const limit of [1, 7, 20]) assert.deepEqual(idsOf(search('widget type', { limit })), idsOf(whole).slice(0, limit));
+});
+
+test('rows are summary rows with a positive score, best first', () => {
+  const rows = search('access package');
+  for (const row of rows) {
+    assert.ok(!('raw_diff' in row) && 'raw_diff_chars' in row && 'snapshot_date' in row);
+    assert.ok(row.score > 0);
+  }
+  assert.deepEqual(rows.map((row) => row.score), rows.map((row) => row.score).sort((a, b) => b - a));
+});
+
+// ---------- the index follows the data ----------
+
+test('a change added after the index was built is found', () => {
+  const live = new DatabaseSync(':memory:');
+  live.exec(SCHEMA_SQL);
+  const add = adder(live);
+  add.collected('group', 'disableNesting');
+  assert.deepEqual(warmKeywordIndex(live).rows, 1);
+  assert.deepEqual(keywordSearch(live, 'passkey'), []);
+
+  // A local database is written by the collectors while the server has it open.
+  const added = add.collected('fido2AuthenticationMethod', 'passkeyType');
+  assert.deepEqual(idsOf(keywordSearch(live, 'passkey')), [added]);
+  assert.equal(warmKeywordIndex(live).rows, 2);
+});
+
+// ---------- fallback ----------
+
+test('a fragment the index cannot match falls back to the substring scan', () => {
+  // Not a word, a prefix or a camelCase word of anything — but it is inside "disableNesting".
+  const rows = search('ableNest');
+  assert.deepEqual(idsOf(rows), [ids.nesting]);
+  assert.deepEqual(rows, likeSearch(db, 'ableNest', { limit: 100 }));
+});
+
+test('without FTS5, keyword search is the LIKE scan, in the same shape', (t) => {
+  const { db: plain } = buildDb();
+  const exec = DatabaseSync.prototype.exec;
+  // What a SQLite build without the extension says.
+  t.mock.method(DatabaseSync.prototype, 'exec', function (sql) {
+    if (/fts5/i.test(sql)) throw new Error('no such module: fts5');
+    return exec.call(this, sql);
+  });
+  const logged = t.mock.method(console, 'error', () => {});
+
+  assert.equal(warmKeywordIndex(plain).engine, 'like');
+  for (const query of ['access package', 'auditLogRecordType', 'groups API nesting']) {
+    const rows = keywordSearch(plain, query, { limit: 50 });
+    assert.ok(rows.length > 0);
+    assert.deepEqual(rows, likeSearch(plain, query, { limit: 50 }), query);
+    assert.deepEqual(Object.keys(rows[0]).sort(), Object.keys(search(query)[0]).sort(), 'the same fields either way');
+  }
+  assert.equal(logged.mock.callCount(), 1, 'said once, and the index is not attempted again');
+  assert.match(logged.mock.calls[0].arguments[0], /no such module: fts5.*LIKE/);
+});
+
+test('the index reports itself', () => {
+  const status = warmKeywordIndex(db);
+  assert.equal(status.engine, 'fts5');
+  assert.equal(status.rows, db.prepare('SELECT COUNT(*) AS c FROM changes').get().c);
+});

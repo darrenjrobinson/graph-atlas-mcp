@@ -5,6 +5,7 @@ import { dirname, join } from 'node:path';
 import { gunzipSync } from 'node:zlib';
 import * as sqliteVec from 'sqlite-vec';
 import { fetchLatestDataRelease } from './github-releases.js';
+import { warmKeywordIndex } from './fts.js';
 
 const CACHE_DIR = join(homedir(), '.graph-atlas-mcp');
 const CACHE_DB_PATH = join(CACHE_DIR, 'graph-atlas.db');
@@ -111,6 +112,13 @@ export async function openDatabase(): Promise<DatabaseSync> {
     log('sqlite-vec loaded — semantic search available (subject to OPENAI_API_KEY)');
   } catch (err) {
     log(`sqlite-vec unavailable (${(err as Error).message}) — search_changes will run in keyword-only mode`);
+  }
+
+  // Built here, not on the first search, so no tool call waits for it. Failure is logged by
+  // fts.ts and leaves keyword search on its LIKE fallback.
+  const keyword = warmKeywordIndex(db);
+  if (keyword.engine === 'fts5') {
+    log(`full-text index built over ${keyword.rows} changes in ${Math.round(keyword.buildMs)}ms — keyword search ranks by BM25`);
   }
 
   return db;

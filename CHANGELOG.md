@@ -11,6 +11,29 @@ GitHub release notes (scripts/extract-changelog.js).
 
 ## [Unreleased]
 
+### Changed
+
+- `search_changes` keyword search ranks by BM25 over a full-text index, where it used to
+  scan with `LIKE` and count matching terms. A rare word now outweighs a common one, so
+  "groups API nesting" leads with the one change that mentions nesting, not with whichever
+  row says "group" most often. Hybrid mode fuses this ranking with the semantic one, so its
+  order changes too. `score` in keyword mode is the BM25 score (higher is better), no longer
+  a term count.
+- Keyword search reads camelCase names as their words: "access package" finds
+  `accessPackage` and every name containing it, ranked above `packageAccessEntity`, which
+  merely has both words. A camelCase query word is searched as one name: `auditLogRecordType`
+  returns that enum's 102 changes, not every change with a "type" in it.
+- Plurals and tenses are folded ("policies" finds `policy`) and a word also finds the words
+  it starts ("auth" finds `authentication`). A fragment from the middle of a word is still
+  found, by the old substring scan, when the index has no match for it.
+
+### Added
+
+- The full-text index is built in memory when the server starts (about 0.15s for 4,000
+  changes) and rebuilt if the database changes underneath it. Nothing is written to the
+  database, and the data releases are unchanged. Where the bundled SQLite has no FTS5,
+  keyword search stays on the `LIKE` scan and a line on stderr says so.
+
 ## [1.1.0] - 2026-12-16
 
 ### Changed
