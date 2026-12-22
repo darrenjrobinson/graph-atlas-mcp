@@ -24,7 +24,8 @@ GitHub release notes (scripts/extract-changelog.js).
   merely has both words. A camelCase query word is searched as one name: `auditLogRecordType`
   returns that enum's 102 changes, not every change with a "type" in it.
 - Plurals and tenses are folded ("policies" finds `policy`) and a word also finds the words
-  it starts ("auth" finds `authentication`). A fragment from the middle of a word is still
+  it starts ("auth" finds `authentication`). A whole word is not stretched that way: "used"
+  does not find `user`, nor "settings" `setup`. A fragment from the middle of a word is still
   found, by the old substring scan, when the index has no match for it.
 
 ### Added

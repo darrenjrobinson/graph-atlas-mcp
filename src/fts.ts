@@ -16,7 +16,8 @@ import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
  * - the Porter stemmer folds plurals and tenses, so "policies" finds `policy`;
  * - a query word is searched as itself and as a prefix (buildMatchQuery), so "auth" finds
  *   `authentication` and "accesspackage" finds the changelog rows, whose object names are
- *   stored lowercased with no word boundaries to split on.
+ *   stored lowercased with no word boundaries to split on — unless the stemmer shortens the
+ *   word, when the prefix would be its stem and not what was typed (stemsToItself).
  *
  * FTS5 is compiled into the SQLite that Node 24 bundles. Where it is not, ftsSearch returns
  * null and keywordSearch (search.ts) uses its LIKE scan.
@@ -33,6 +34,7 @@ const MIN_PREFIX_CHARS = 3;
  * bm25() weights, in column order. A term in an object's name says more about a change than
  * the same term in its description, which for collected rows repeats the name anyway.
  */
+const TOKENIZER = `tokenize = 'porter unicode61'`;
 const COLUMNS = ['object_name', 'property_name', 'description', 'vals', 'meta'] as const;
 const WEIGHTS = [10, 5, 2, 1, 0.5];
 const BM25 = `bm25(change_fts, ${WEIGHTS.join(', ')})`;
@@ -94,13 +96,33 @@ export function recoverCase(name: string | null | undefined, description: string
 /** Words that are never searched for on their own: stopwords and single characters. */
 const isIgnored = (lower: string) => lower.length < 2 || STOPWORDS.has(lower);
 
+/** A word's stem, as the index's tokenizer computes it. */
+export type Stemmer = (lower: string) => string;
+
+/**
+ * Whether the stemmer leaves a word whole, so that its prefix is the prefix that was typed.
+ *
+ * FTS5 stems a prefix term before matching it, and the Porter stemmer cuts hard: "added" is
+ * `ad`, "used" is `us`, "settings" is `set`, "identity" is `ident`. As prefixes those match
+ * `admin`, `user`, `setup` and `identifier` — words nobody searched for. A word the stemmer
+ * shortens was a whole word to begin with, not the start of one, and the exact term already
+ * finds its other forms, so it gets no prefix term. A dropped final e is not shortening
+ * (`package` → `packag`, which still completes to `packagemanifest`). A final y turned to i
+ * is not either (`policy` → `polici`), but that stem is no longer how the word starts: as a
+ * prefix it finds only `policies`, which the exact term has already, so it is left out too.
+ */
+function stemsToItself(lower: string, stem: string): boolean {
+  return stem === lower || `${stem}e` === lower;
+}
+
 /**
  * The FTS5 MATCH expression for a query, or '' when the query has nothing to search for.
  *
  * Terms are OR'd and bm25() scores each one separately, so a row earns more for every term it
  * has, most for the rare ones, and the extra terms here work as boosts:
  *
- * - a plain word is searched exactly and as a prefix — an exact hit scores on both;
+ * - a plain word is searched exactly and, if the stemmer leaves it whole (stemsToItself),
+ *   as a prefix — an exact hit scores on both;
  * - two plain words in a row are also searched as a phrase, which is what puts
  *   `accessPackage` above `packageAccessEntity` for "access package". A phrase is a term
  *   like any other — a row that has it is a match — so it needs one searchable word in it:
@@ -109,8 +131,11 @@ const isIgnored = (lower: string) => lower.length < 2 || STOPWORDS.has(lower);
  * - a camelCase word is one name, not several words: it is searched whole, as a prefix, and
  *   as the phrase of its words (which finds it inside a longer name). Its words are not
  *   searched one by one — "auditLogRecordType" is not a search for everything with a "type".
+ *   Its prefix is always searched: a name's stem is long enough to match only that name.
+ *
+ * `stem` is the index's stemmer (stemmerFor). Without one, every word is taken to be whole.
  */
-export function buildMatchQuery(query: string): string {
+export function buildMatchQuery(query: string, stem: Stemmer = (lower) => lower): string {
   const words = query.split(/[^A-Za-z0-9]+/).filter(Boolean).slice(0, MAX_QUERY_WORDS);
   const terms = new Set<string>();
   const phrases = new Set<string>();
@@ -131,7 +156,7 @@ export function buildMatchQuery(query: string): string {
     previousPlain = lower;
     if (ignored) continue;
     terms.add(`"${lower}"`);
-    if (lower.length >= MIN_PREFIX_CHARS) terms.add(`"${lower}" *`);
+    if (lower.length >= MIN_PREFIX_CHARS && stemsToItself(lower, stem(lower))) terms.add(`"${lower}" *`);
   }
 
   // A phrase needs a word to hang on: with no searchable word at all, the query is empty.
@@ -149,6 +174,7 @@ interface IndexState {
   signature: string;
   /** null: this database's index could not be built, and is not tried again. */
   index: DatabaseSync | null;
+  stem: Stemmer;
   rows: number;
   buildMs: number;
 }
@@ -168,11 +194,42 @@ function signature(db: DatabaseSync): string {
   return `${n}:${newest}:${version}`;
 }
 
-function build(db: DatabaseSync): { index: DatabaseSync; rows: number } {
+// Stems are asked for once per distinct query word; this only stops the memo growing for ever.
+const STEM_MEMO_MAX = 5_000;
+
+/**
+ * The stemmer the index uses, asked through SQLite so it can never disagree with it: a word
+ * is indexed into a one-row table with the same tokenizer and its term read back from the
+ * table's vocabulary. Anything unexpected leaves the word as it is, which costs nothing but
+ * the prefix rule for that word.
+ */
+function stemmerFor(index: DatabaseSync): Stemmer {
+  index.exec(`CREATE VIRTUAL TABLE stem_probe USING fts5(word, ${TOKENIZER})`);
+  index.exec(`CREATE VIRTUAL TABLE stem_vocab USING fts5vocab(stem_probe, 'row')`);
+  const clear = index.prepare('DELETE FROM stem_probe');
+  const put = index.prepare('INSERT INTO stem_probe (word) VALUES (?)');
+  const read = index.prepare('SELECT term FROM stem_vocab');
+  const known = new Map<string, string>();
+
+  return (lower) => {
+    let stem = known.get(lower);
+    if (stem === undefined) {
+      clear.run();
+      put.run(lower);
+      const terms = read.all() as Array<{ term: string }>;
+      stem = terms.length === 1 ? terms[0].term : lower;
+      if (known.size >= STEM_MEMO_MAX) known.clear();
+      known.set(lower, stem);
+    }
+    return stem;
+  };
+}
+
+function build(db: DatabaseSync): { index: DatabaseSync; rows: number; stem: Stemmer } {
   const index = new DatabaseSync(':memory:');
   try {
     // endpoint and detected_at are carried so the filter and the tie-break run before the LIMIT.
-    index.exec(`CREATE VIRTUAL TABLE change_fts USING fts5(${COLUMNS.join(', ')}, endpoint UNINDEXED, detected_at UNINDEXED, tokenize = 'porter unicode61')`);
+    index.exec(`CREATE VIRTUAL TABLE change_fts USING fts5(${COLUMNS.join(', ')}, endpoint UNINDEXED, detected_at UNINDEXED, ${TOKENIZER})`);
     const insert = index.prepare(`INSERT INTO change_fts (rowid, ${COLUMNS.join(', ')}, endpoint, detected_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`);
     const rows = db
       .prepare('SELECT id, endpoint, detected_at, object_type, object_name, property_name, change_kind, old_value, new_value, description FROM changes')
@@ -193,7 +250,7 @@ function build(db: DatabaseSync): { index: DatabaseSync; rows: number } {
       );
     }
     index.exec('COMMIT');
-    return { index, rows: rows.length };
+    return { index, rows: rows.length, stem: stemmerFor(index) };
   } catch (err) {
     index.close();
     throw err;
@@ -212,10 +269,10 @@ function stateFor(db: DatabaseSync): IndexState {
   let next: IndexState;
   try {
     const built = build(db);
-    next = { signature: sig, index: built.index, rows: built.rows, buildMs: performance.now() - started };
+    next = { signature: sig, index: built.index, stem: built.stem, rows: built.rows, buildMs: performance.now() - started };
   } catch (err) {
     log(`full-text index unavailable (${(err as Error).message}) — keyword search uses LIKE matching instead of BM25`);
-    next = { signature: sig, index: null, rows: 0, buildMs: 0 };
+    next = { signature: sig, index: null, stem: (lower) => lower, rows: 0, buildMs: 0 };
   }
   states.set(db, next);
   return next;
@@ -250,12 +307,11 @@ export interface FtsHit {
  * signal to fall back, and [] when the index has no match.
  */
 export function ftsSearch(db: DatabaseSync, query: string, opts: { endpoint?: string; limit: number }): FtsHit[] | null {
-  const match = buildMatchQuery(query);
-  if (!match) return [];
-
   try {
-    const { index } = stateFor(db);
+    const { index, stem } = stateFor(db);
     if (!index) return null;
+    const match = buildMatchQuery(query, stem);
+    if (!match) return [];
 
     const params: SQLInputValue[] = [match];
     let sql = `SELECT rowid AS id, ${BM25} AS bm FROM change_fts WHERE change_fts MATCH ?`;

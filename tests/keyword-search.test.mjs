@@ -69,6 +69,9 @@ function buildDb() {
     add.collected('security.auditLogRecordType', 'value', { type: 'EnumType', date: '2026-11-05' }),
     add.collected('security.auditLogRecordType', 'value', { type: 'EnumType', date: '2026-11-04' }),
   ];
+  // "group" and "api" are common words in the real data too.
+  for (const property of ['sponsorOf', 'mailboxId', 'accessType', 'isFavorite', 'infoCatalogs', 'welcomeMessageEnabled']) add.collected('group', property);
+  for (const name of ['apiUsageReportOnboardingStatus', 'apiApplication', 'integrationApiKeyCredentials', 'apiServicePrincipal', 'onPremisesPublishingApiCall']) add.collected(name, null);
   // Enough ordinary rows that "type" and "added" are what they are in the real data: everywhere.
   for (let i = 0; i < 60; i++) add.collected(`widgetKind${i}`, i % 3 ? `setting${i}` : null, { endpoint: i % 2 ? 'v1.0' : 'beta' });
   return { db, ids };
@@ -194,6 +197,46 @@ test('plurals and tenses are folded, and a word finds the words it starts', () =
   const auth = idsOf(search('auth method'));
   assert.ok(auth.includes(ids.fido2) && auth.includes(ids.methodsPolicy), 'auth → authentication');
   assert.ok(idsOf(search('oauth2 permission grant')).includes(ids.oauth), 'a lone leading letter does not hide the name');
+});
+
+test('a word the stemmer shortens is not searched as a prefix', () => {
+  // FTS5 stems a prefix term too, so the prefix searched would be the stem, not what was typed.
+  const stems = { added: 'ad', used: 'us', settings: 'set', identity: 'ident', groups: 'group', package: 'packag', policy: 'polici', auth: 'auth' };
+  const stem = (word) => stems[word] ?? word;
+  assert.equal(buildMatchQuery('added', stem), '"added"');
+  assert.equal(buildMatchQuery('used settings', stem), '"used" OR "settings" OR "used settings"');
+  assert.equal(buildMatchQuery('identity groups', stem), '"identity" OR "groups" OR "identity groups"');
+  assert.equal(buildMatchQuery('auth', stem), '"auth" OR "auth" *', 'a word left whole still is');
+  assert.equal(buildMatchQuery('package', stem), '"package" OR "package" *', 'a dropped final e is not shortening');
+  assert.equal(buildMatchQuery('policy', stem), '"policy"', 'a y turned to i leaves a stem the word does not start with: nothing to complete');
+  assert.equal(buildMatchQuery('accessPackages', stem), '"accesspackages" OR "accesspackages" * OR "access packages"', 'and a name always is');
+});
+
+test('a whole word does not find the words its stem happens to start', () => {
+  const db2 = new DatabaseSync(':memory:');
+  db2.exec(SCHEMA_SQL);
+  const add = adder(db2);
+  const usedLicenses = add.collected('licenseUnitsDetail', 'usedLicenses');
+  const user = add.collected('user', 'mailNickname');
+  const groupSettings = add.collected('groupSettings', null);
+  const setup = add.collected('deviceEnrollment', 'setupComplete');
+  const identitySet = add.collected('identitySet', 'application');
+  const identifier = add.collected('application', 'identifierUris');
+  const admin = add.collected('adminConsentRequestPolicy', 'isEnabled', { kind: 'removed' });
+  // A changelog name its prose never spells, so only a prefix can reach inside it.
+  const packageManifest = add.changelog('packagemanifest', '[Teamwork] The manifest of an app can now be read.');
+  for (let i = 0; i < 20; i++) add.collected(`widgetKind${i}`, null);
+  const found = (query) => idsOf(keywordSearch(db2, query, { limit: 100 }));
+
+  assert.deepEqual(found('used'), [usedLicenses], '"used" is not "us…": no user');
+  assert.ok(found('settings').includes(groupSettings) && !found('settings').includes(setup), '"settings" is not "set…": no setup');
+  assert.ok(found('identity').includes(identitySet) && !found('identity').includes(identifier), '"identity" is not "ident…": no identifier');
+  assert.ok(!found('added').includes(admin), '"added" is not "ad…": no admin');
+  assert.ok(found('user').includes(user) && found('users').includes(user), 'the stem itself still matches, either way round');
+
+  assert.deepEqual(found('package'), [packageManifest], 'a word the stemmer leaves whole still completes');
+  assert.deepEqual(found('policy'), [admin], 'and a word it only respells still finds its own forms');
+  assert.deepEqual(found('policies'), [admin]);
 });
 
 test('an exact word outranks a word that only starts with it', () => {
