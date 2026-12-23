@@ -27,6 +27,9 @@ GitHub release notes (scripts/extract-changelog.js).
   it starts ("auth" finds `authentication`). A whole word is not stretched that way: "used"
   does not find `user`, nor "settings" `setup`. A fragment from the middle of a word is still
   found, by the old substring scan, when the index has no match for it.
+- Lockfile: `@modelcontextprotocol/ext-apps` 2.1.0 (from 2.0.4). The published range is
+  unchanged. This is the version the visualiser is bundled with, which grows by 4.6KB; the
+  tools, the UI resource and their results are the same as under 2.0.4.
 
 ### Added
 
