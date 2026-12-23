@@ -130,6 +130,24 @@ falls back to `./graph-atlas.db` in the current working directory.
 - "What changed in the last 7 days on the beta endpoint?"
 - "Show me sensitivity label or DLP policy changes"
 
+### How search works
+
+`search_changes` ranks changes two ways and fuses the results:
+
+- **Keyword**: BM25 over a full-text index the server builds in memory at startup (about
+  0.15s for 4,000 changes, nothing to set up). camelCase names are read as their words and
+  plurals are folded, so "access packages" finds `accessPackage`; a word also finds the
+  words it starts, so "auth" finds `authentication`. A camelCase word in a query is one name:
+  `accessPackage` finds that object and the names that contain it, not every change with
+  "access" in it.
+- **Semantic**: OpenAI embeddings compared with sqlite-vec, when `OPENAI_API_KEY` is set.
+  This is what connects a query to changes that share no words with it.
+
+With a key the two rankings are fused by Reciprocal Rank Fusion; without one, search is
+keyword only. `mode` selects either ranking by itself. On a Node whose bundled SQLite has no
+FTS5, keyword search falls back to `LIKE` matching ranked by term count and says so on
+stderr (Node 22.24 and 24 both have FTS5).
+
 ### Response sizes and paging
 
 Every tool response is sized to fit a single tool result: lists aim for 24,000 characters,
@@ -304,13 +322,9 @@ Real bugs caught and fixed while building this:
 
 ## Known limitations
 
-- **Keyword search** matches words, not meaning. It ranks by BM25 over a full-text index the
-  server builds in memory at startup (about 0.15s for 4,000 changes), reading camelCase names
-  as their words and folding plurals, so "access packages" finds `accessPackage` and "auth"
-  finds `authentication`. It cannot know that "SoD" is separation of duties: that takes
-  semantic search. On a Node whose bundled SQLite has no FTS5 it falls back to `LIKE`
-  matching ranked by term count, and says so on stderr (Node 22.24 and 24 both have FTS5).
 - **Semantic search** requires `OPENAI_API_KEY`; vector storage uses [sqlite-vec](https://github.com/asg017/sqlite-vec) (bundled, no external vector DB).
+  Without a key, `search_changes` matches words, not meaning: it cannot know that "SoD" is
+  separation of duties. See [How search works](#how-search-works).
 - **`$metadata` diffing** covers schema-level changes only — not behavioral, permission, or
   endpoint-level changes that don't show up in the CSDL itself.
 - Backfilled changelog records are feature-level ("Added the X resource type"), not
