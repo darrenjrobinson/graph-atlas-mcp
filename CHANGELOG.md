@@ -11,6 +11,8 @@ GitHub release notes (scripts/extract-changelog.js).
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-23
+
 ### Changed
 
 - `search_changes` keyword search ranks by BM25 over a full-text index, where it used to
