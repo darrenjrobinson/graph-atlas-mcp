@@ -7,8 +7,9 @@ import { fitRows, jsonResult } from './respond.js';
 export const name = 'search_changes';
 export const description =
   'Search Microsoft Graph API change history using natural-language or keyword queries across all sources ' +
-  '(seed-entra-ms, backfill-graph-changelog, self). Hybrid BM25-style keyword + semantic search, fused via ' +
-  'Reciprocal Rank Fusion; degrades to keyword-only without OPENAI_API_KEY configured. Returns compact rows, best ' +
+  '(seed-entra-ms, backfill-graph-changelog, self). Hybrid BM25 keyword + semantic search, fused via ' +
+  'Reciprocal Rank Fusion; degrades to keyword-only without OPENAI_API_KEY configured. Keyword matching reads ' +
+  'camelCase names as their words and stems them, so "access packages" finds accessPackage. Returns compact rows, best ' +
   'match first; next_offset is set when more matches exist — pass it back as offset. A search ranks its best ' +
   `${SEARCH_WINDOW} matches; capped_at on the last page means there were more — refine the query to reach them. ` +
   'Rows never carry the CSDL diff — raw_diff_chars says one exists; get_change_detail returns it.';

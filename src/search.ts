@@ -1,5 +1,6 @@
 import type { DatabaseSync, SQLInputValue } from 'node:sqlite';
 import { CHANGE_SUMMARY_COLUMNS } from './change-rows.js';
+import { STOPWORDS, ftsSearch } from './fts.js';
 
 /**
  * A search hit: the summary columns of a change (see change-rows.ts). raw_diff is deliberately
@@ -36,8 +37,6 @@ export const SEARCH_WINDOW = 500;
 // sqlite-vec refuses a KNN query for more neighbours than this.
 const VEC_K_MAX = 4096;
 
-const STOPWORDS = new Set(['the', 'a', 'an', 'to', 'for', 'of', 'in', 'on', 'and', 'or', 'has', 'have', 'been', 'is', 'are']);
-
 function tokenize(query: string): string[] {
   return Array.from(
     new Set(
@@ -49,16 +48,52 @@ function tokenize(query: string): string[] {
   );
 }
 
+type ScoredRow = ChangeRow & { score: number };
+
+/** Summary rows for a ranked list of change ids, in the list's order. */
+function rowsInOrder(db: DatabaseSync, ranked: Array<{ id: number; score: number }>): ScoredRow[] {
+  if (ranked.length === 0) return [];
+  const placeholders = ranked.map(() => '?').join(',');
+  const rows = db.prepare(`SELECT ${CHANGE_SUMMARY_COLUMNS} FROM changes WHERE id IN (${placeholders})`).all(...ranked.map((r) => r.id)) as unknown as ChangeRow[];
+  const byId = new Map(rows.map((row) => [row.id, row]));
+  const out: ScoredRow[] = [];
+  for (const { id, score } of ranked) {
+    const row = byId.get(id);
+    if (row) out.push({ ...row, score });
+  }
+  return out;
+}
+
 /**
- * BM25 (via SQLite FTS5) isn't available — node:sqlite's bundled build doesn't ship the FTS5
- * extension. This is a keyword-only fallback: candidate rows are pulled via LIKE across the
- * concatenated searchable text, then ranked in JS by distinct-term coverage and hit count.
+ * Keyword search: BM25 over the full-text index (fts.ts), best match first.
+ *
+ * Falls back to likeSearch when there is no index to ask — a SQLite build without FTS5 — and
+ * when the index finds nothing: it matches whole words, word prefixes and the words inside
+ * camelCase names, so a fragment from the middle of a word ("ovision") is something only the
+ * substring scan can find. The choice depends on the query alone, never on the page asked
+ * for, so every page of one search comes from one ranking.
  */
 export function keywordSearch(
   db: DatabaseSync,
   query: string,
   opts: { endpoint?: string; limit?: number } = {},
-): Array<ChangeRow & { score: number }> {
+): ScoredRow[] {
+  const limit = Math.min(opts.limit ?? 10, SEARCH_WINDOW + 1);
+  const hits = ftsSearch(db, query, { endpoint: opts.endpoint, limit });
+  if (hits && hits.length > 0) return rowsInOrder(db, hits);
+  return likeSearch(db, query, { endpoint: opts.endpoint, limit });
+}
+
+/**
+ * The keyword search this server had before the full-text index, kept as its fallback:
+ * candidate rows are pulled via LIKE across the concatenated searchable text, then ranked in
+ * JS by distinct-term coverage and hit count.
+ */
+export function likeSearch(
+  db: DatabaseSync,
+  query: string,
+  opts: { endpoint?: string; limit?: number } = {},
+): ScoredRow[] {
   const terms = tokenize(query);
   if (terms.length === 0) return [];
 
@@ -128,7 +163,7 @@ export function semanticSearch(
   db: DatabaseSync,
   queryEmbedding: Float32Array,
   opts: { endpoint?: string; limit?: number } = {},
-): Array<ChangeRow & { score: number }> {
+): ScoredRow[] {
   const limit = Math.min(opts.limit ?? 10, SEARCH_WINDOW + 1);
   // Over-fetch before the endpoint filter so filtering doesn't starve the KNN result set.
   const k = Math.min(opts.endpoint ? limit * 4 : limit, VEC_K_MAX);
@@ -141,20 +176,8 @@ export function semanticSearch(
 
     if (neighbors.length === 0) return [];
 
-    const rowsById = new Map<number, ChangeRow>();
-    const ids = neighbors.map((n) => n.rowid);
-    const placeholders = ids.map(() => '?').join(',');
-    const rows = db.prepare(`SELECT ${CHANGE_SUMMARY_COLUMNS} FROM changes WHERE id IN (${placeholders})`).all(...ids) as unknown as ChangeRow[];
-    for (const row of rows) rowsById.set(row.id, row);
-
-    const results = neighbors
-      .map((n) => {
-        const row = rowsById.get(n.rowid);
-        if (!row) return null;
-        if (opts.endpoint && row.endpoint !== opts.endpoint) return null;
-        return { ...row, score: 1 / (1 + n.distance) };
-      })
-      .filter((r): r is ChangeRow & { score: number } => r !== null);
+    const scored = rowsInOrder(db, neighbors.map((n) => ({ id: n.rowid, score: 1 / (1 + n.distance) })));
+    const results = opts.endpoint ? scored.filter((row) => row.endpoint === opts.endpoint) : scored;
 
     return results.slice(0, limit);
   } catch (err) {
@@ -165,9 +188,9 @@ export function semanticSearch(
 
 /** Reciprocal Rank Fusion — standard k=60 constant (PRD §7.5). */
 function reciprocalRankFusion(
-  lists: Array<Array<ChangeRow & { score: number }>>,
+  lists: Array<ScoredRow[]>,
   limit: number,
-): Array<ChangeRow & { score: number }> {
+): ScoredRow[] {
   const RRF_K = 60;
   const fused = new Map<number, { row: ChangeRow; score: number }>();
 
@@ -200,14 +223,14 @@ export async function hybridSearch(
   db: DatabaseSync,
   query: string,
   opts: { endpoint?: string; limit?: number; offset?: number; mode?: 'hybrid' | 'semantic' | 'keyword' } = {},
-): Promise<{ mode: 'hybrid' | 'semantic' | 'keyword'; results: Array<ChangeRow & { score: number }>; has_more: boolean; capped: boolean }> {
+): Promise<{ mode: 'hybrid' | 'semantic' | 'keyword'; results: ScoredRow[]; has_more: boolean; capped: boolean }> {
   const limit = opts.limit ?? 10;
   const offset = opts.offset ?? 0;
   // One past the window, so a ranking that continues beyond it can be told from one that ends there.
   const pool = { endpoint: opts.endpoint, limit: SEARCH_WINDOW + 1 };
   const requestedMode = opts.mode ?? 'hybrid';
 
-  const pageOf = (mode: 'hybrid' | 'semantic' | 'keyword', ranked: Array<ChangeRow & { score: number }>) => {
+  const pageOf = (mode: 'hybrid' | 'semantic' | 'keyword', ranked: ScoredRow[]) => {
     const window = ranked.slice(0, SEARCH_WINDOW);
     return {
       mode,
